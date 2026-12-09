@@ -194,12 +194,12 @@
 | 项 | 状态 | 说明 |
 |----|------|------|
 | **R4** 成员变更伪实现 | ✅ 已处理 | AddPeer/RemovePeer/ApplyConfigChange 已移除（全树无调用方）。真正的成员变更需要 joint consensus（论文 §6），应作为整体设计后再接入 |
-| **M2** 新 leader next_index_ 未考虑快照基线 | ❌ 未修 | 有 InstallSnapshot 兜底，影响延迟不影响正确性 |
+| **M2** 新 leader next_index_ 未考虑快照基线 | ✅ 已修复 | BecomeLeader 的 serve_from 改为「有快照基线时 = 基线+1，否则 = 最后日志+1」，避免对已持有基线的 follower 强制走 InstallSnapshot 往返 |
 | **M3** 快速回退线性扫描 | ✅ 已修复 | ReplicateLog 的 conflict_term 查找改为二分（upper_bound），消除 O(N) 扫描 |
-| **M6** 状态机应用与 RPC 共用大锁 | ⚠️ 部分缓解 | R1 修复后 Apply 已在 mu_ 之外执行，但 ApplyCommitted 仍在心跳/复制线程串行驱动；完全独立 apply 线程未实现 |
-| **M8** 无 PreVote | ❌ 未修 | 需要新增 RPC 类型与状态机分支 |
+| **M6** 状态机应用与 RPC 共用大锁 | ✅ 已修复 | 新增独立 apply 线程（ApplyLoop）：ReplicateLog/HandleAppendEntries 只推进 commit_index_ 并 notify，apply 线程被 commit_cv_ 唤醒后在 mu_ 之外执行状态机回调。慢速命令不再阻塞心跳与入站 RPC。follower 路径（HandleAppendEntries）在 apply 线程未运行时（测试脚手架）仍内联 apply 以保持确定性 |
+| **M8** 无 PreVote | ✅ 已修复 | 实现 PreVote（论文 §9.6）：RaftOptions.prevote_enabled 开启后，节点先用当前任期发试探性拉票（candidate_id=0 标记），多数派确认「日志不会拒绝我」才 BecomeCandidate。试探不提升任期、不记票、不重置选举超时——分区恢复/重启节点不再用自增任期打扰现存 leader |
 | **M9** GetFixed* 无边界检查 | ✅ 已修复 | RaftLogEntry::Deserialize（未检查版）已移除；LoadSnapshotData 改用 ReadFixed*；所有解析点均走边界检查路径 |
-| 选举/复制/提交路径测试缺失 | ✅ 已补齐 | 新增 11 项测试（见下） |
+| 选举/复制/提交路径测试缺失 | ✅ 已补齐 | 新增 14 项测试（见下） |
 
 ### 第二轮修复（2026-12-09 续）
 
@@ -211,7 +211,7 @@
 | **新发现并修复** | **RPC 编解码字节序与条目偏移双重 bug**：SerializeAppendEntries 等用大端写入，但反序列化循环方向写反（`b=7..0` 配 `v=(v<<8)|data[off+b]` 实际是小端语义），且 entry 从消息头部而非长度前缀后解析。表现为 Serialize→Deserialize 往返失败。已统一为「data[off] 为最高位字节」的大端读法，并修正 entry 偏移。此 bug 由新增的往返测试捕获 |
 | **新发现并修复** | HandleRequestVote/HandleAppendEntries/HandleInstallSnapshot 在 BecomeFollower 提升任期后，响应仍携带旧任期快照——candidate 会误以为自己的任期仍是最新而继续错误竞选。已在 BecomeFollower 后刷新 resp.term |
 
-### 新增测试覆盖（11 项）
+### 新增测试覆盖（14 项）
 
 选举：`TestRequestVoteRejectsStaleLog`（选举限制）、`TestRequestVoteAcceptsNewerTerm`、
 `TestRequestVoteOneVotePerTerm`（每任期一票）、`TestRequestVoteStaleTermRejected`。
@@ -224,12 +224,27 @@
 反序列化：`TestDeserializeRejectsMalformed`（R2 回归：截断/伪造报文）、
 `TestLogEntryTryDeserializeBounds`（条目边界）。
 
+M2/M8（第三轮）：`TestNewLeaderSeedsNextIndexFromSnapshotBaseline`、
+`TestPreVoteProbeDoesNotDisturb`、`TestPreVoteDoesNotConsumeVoteBudget`。
+
 ### 验证结果
 
 ```
 100% tests passed out of 18   (ctest, Release, clang++ 22 / MSVC STL)
-  raft_test    Passed  41.99 sec   (12 项快照/分块传输测试)
-  cluster_test Passed  36.17 sec   (94 项集群集成测试)
-  db_test      Passed 385.34 sec   (含 L0/L1 compaction、崩溃恢复、背压)
+  raft_test    47.25 sec   (26 项：12 快照/分块 + 11 选举/复制/提交/反序列化 + 3 M2/M8)
+  cluster_test 32.96 sec   (94 项集群集成测试)
+  db_test     375.56 sec   (含 L0/L1 compaction、崩溃恢复、背压)
   其余 15 项全部通过
 ```
+
+### 第三轮修复（2026-12-09 续）：M2 / M6 / M8
+
+| 项 | 内容 |
+|----|------|
+| **M2** | `BecomeLeader` 的 `serve_from` 改为「有快照基线时 = 基线+1，否则 = 最后日志+1」。旧代码对所有 peer 一律 `next_index_ = last_log_index+1`、`match_index_ = 0`，对已持有相同基线的 follower 会强制走一次 InstallSnapshot 往返才能开始日志复制 |
+| **M6** | 新增独立 apply 线程 `ApplyLoop`：`ReplicateLog`/`HandleAppendEntries` 只推进 `commit_index_` 并 `notify`，apply 线程被 `commit_cv_` 唤醒后在 `mu_` 之外执行状态机回调。慢速命令（大事务、磁盘抖动的 follower）不再阻塞心跳发送与入站 RPC。follower 路径在 apply 线程未运行（测试脚手架不调 `Start()`）时仍内联 apply 以保持确定性；`ApplyCommitted` 对 `last_applied_` 幂等，两条路径不会重复应用 |
+| **M8** | 实现 PreVote（论文 §9.6）：`RaftOptions.prevote_enabled`（默认关）。开启后节点先用当前任期发试探性拉票（`candidate_id=0` 标记），多数派确认「日志不会拒绝我」才 `BecomeCandidate`。试探**不提升任期、不记票、不重置选举超时**——分区恢复/重启节点不再用自增任期打扰现存 leader。`HandleRequestVote` 识别 `candidate_id==0` 走只读检查路径；更高任期的试探仍会让本节点 step down |
+
+修复过程中处理的两处并发问题：
+- `Stop()` 必须先置 `apply_running_ = false` 再 notify，否则 apply 线程可能永久等待（首轮挂起 10 分钟的根因之一）。
+- `HandleAppendEntries` 内联 apply 与 apply 线程在 `last_applied_` 上竞争：改为「apply 线程未运行时才内联」，避免双路径竞态与回调窗口死锁。

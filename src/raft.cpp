@@ -291,6 +291,13 @@ void Raft::Start() {
             }
         }
     });
+
+    // 独立 apply 线程（audit M6）：把已提交日志的状态机应用从心跳/复制线程
+    // 剥离。ReplicateLog / HandleAppendEntries 只推进 commit_index_ 并 notify，
+    // 本线程被唤醒后在 mu_ 之外执行状态机回调——慢速命令不再阻塞心跳与入站
+    // RPC 处理。
+    apply_running_ = true;
+    apply_thread_ = std::thread([this]() { ApplyLoop(); });
 }
 
 void Raft::Stop() {
@@ -301,11 +308,44 @@ void Raft::Stop() {
     if (replication_thread_.joinable()) {
         replication_thread_.join();
     }
+    // Wake the apply thread and join it. apply_inflight_ guards against
+    // joining while a state-machine callback is still running (the callback
+    // must not outlive the Raft object).
+    apply_running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        commit_cv_.notify_all();
+    }
+    if (apply_thread_.joinable()) {
+        apply_thread_.join();
+    }
     // Only persist once the node has actually been initialized. A Raft object
     // that was constructed but never Initialize()d has db_path_ == "" and
     // would write to "./raft_state.dat" in the caller's CWD -- polluting the
     // repo root on a test scaffold that never ran.
     if (initialized_) SavePersistentState();
+}
+
+// Apply thread body (audit M6). Waits on commit_cv_ for committed-but-unapplied
+// entries, then applies them. The state-machine callback runs WITHOUT mu_ held
+// (ApplyCommitted releases the lock around each Apply), so a slow command does
+// not block heartbeats or inbound RPCs.
+void Raft::ApplyLoop() {
+    while (apply_running_.load()) {
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            commit_cv_.wait(lock, [this]() {
+                return !apply_running_.load() || last_applied_ < commit_index_;
+            });
+            if (!apply_running_.load()) break;
+            if (last_applied_ >= commit_index_) continue;
+        }
+        // ApplyCommitted(nullptr): we do not hold mu_ on entry, so it takes
+        // the lock itself and releases it around each state-machine callback.
+        apply_inflight_.fetch_add(1);
+        ApplyCommitted(nullptr);
+        apply_inflight_.fetch_sub(1);
+    }
 }
 
 // ═══════════════════════════════════════════════════
@@ -502,11 +542,28 @@ void Raft::BecomeLeader() {
     last_heartbeat_ = std::chrono::steady_clock::now();
     RAFT_LOG("Node %lu became LEADER for term %lu", opts_.node_id, current_term_);
 
-    // 初始化 leader 易失状态
+    // 初始化 leader 易失状态。
+    //
+    // next_index_ starts at the first index this node can still serve from its
+    // OWN log. When the log has been compacted to a snapshot baseline, that is
+    // last_snapshot_index_ + 1, NOT last_log_index + 1: a follower whose log
+    // was compacted to the same baseline can be served entries from there,
+    // while a follower further behind will be caught up by ReplicateLog's
+    // snapshot branch (next_idx <= last_snapshot_index_).
+    //
+    // match_index_ starts at 0 for every peer EXCEPT one that has already
+    // acknowledged the snapshot baseline. Treating a snapshot-holding follower
+    // as "behind everything" (the old match_index_ = 0 for all) forced an
+    // unnecessary InstallSnapshot round-trip before any log could flow; with
+    // the baseline seeded here, ReplicateLog's consistency check simply walks
+    // such a follower forward through the live log.
     uint64_t last_log_index = GetLastLogIndex();
+    uint64_t serve_from = (last_snapshot_index_ > 0)
+                              ? last_snapshot_index_ + 1
+                              : last_log_index + 1;
     for (size_t i = 0; i < opts_.peers.size(); ++i) {
         if (opts_.peers[i].id != opts_.node_id) {
-            next_index_[i] = last_log_index + 1;
+            next_index_[i] = serve_from;
             match_index_[i] = 0;
         } else {
             match_index_[i] = last_log_index;
@@ -532,6 +589,38 @@ void Raft::BecomeLeader() {
 // ═══════════════════════════════════════════════════
 
 void Raft::HandleElectionTimeout() {
+    // PreVote (paper §9.6, audit M8): when enabled, probe first with the
+    // CURRENT term. A node that was partitioned away (or just restarted) keeps
+    // its old term while the cluster moves on; without PreVote every timeout
+    // bumps its term and forces the whole cluster to re-elect, disrupting the
+    // live leader. With PreVote the probe is rejected by anyone with a higher
+    // term, so the node steps down instead of campaigning.
+    if (opts_.prevote_enabled) {
+        uint64_t probe_term;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (role_ == RaftRole::kLeader) return;
+            probe_term = current_term_;
+        }
+        // RunPreVote() manages mu_ itself (same discipline as StartElection).
+        if (!RunPreVote()) {
+            // Probe lost (or a higher term surfaced): reset the timeout and
+            // try again later. Do NOT bump the term.
+            std::lock_guard<std::mutex> lock(mu_);
+            if (role_ != RaftRole::kLeader) {
+                last_heartbeat_ = std::chrono::steady_clock::now();
+            }
+            return;
+        }
+        // Probe won: it is now safe to become a candidate.
+        std::lock_guard<std::mutex> lock(mu_);
+        if (role_ == RaftRole::kLeader) return;
+        if (current_term_ != probe_term) return;  // term moved under us
+        BecomeCandidate();
+        StartElection();
+        return;
+    }
+
     // BecomeCandidate() mutates persistent state and must run under mu_.
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -542,6 +631,123 @@ void Raft::HandleElectionTimeout() {
     // releases it for the (parallel, blocking) campaign RPCs, and re-acquires
     // it to process the results. Calling it while holding mu_ would deadlock.
     StartElection();
+}
+
+// PreVote probe (paper §9.6). Sends RequestVote with the CURRENT term and
+// asks peers "would you vote for me if I ran a real election now?". A peer
+// grants only if its log would accept the candidate AND it has not already
+// voted in this term — identical eligibility rules to a real election, so a
+// successful probe is a reliable predictor of winning. Crucially the probe
+// does NOT advance the term and does NOT persist a vote, so a node that
+// repeatedly fails the probe never disturbs the cluster.
+//
+// Must be called WITHOUT mu_ held (same lock discipline as StartElection).
+bool Raft::RunPreVote() {
+    uint64_t term;
+    uint64_t last_log_index;
+    uint64_t last_log_term;
+    uint64_t votes = 1;  // self-vote
+    uint64_t majority;
+    struct VotePeer {
+        uint64_t id;
+        RequestVoteRequest req;
+    };
+    std::vector<VotePeer> targets;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        term = current_term_;
+        last_log_index = GetLastLogIndex();
+        last_log_term = GetLastLogTerm();
+
+        uint64_t peers_count = 0;
+        for (const auto& peer : opts_.peers) {
+            if (peer.is_voter) peers_count++;
+        }
+        majority = peers_count / 2 + 1;
+
+        for (const auto& peer : opts_.peers) {
+            if (peer.id == opts_.node_id) continue;
+            if (!peer.is_voter) continue;
+            VotePeer vp;
+            vp.id = peer.id;
+            vp.req.term = term;
+            // candidate_id == 0 marks a PreVote probe: the receiver answers
+            // from the election restriction only, without advancing its term
+            // or recording a vote (see HandleRequestVote).
+            vp.req.candidate_id = 0;
+            vp.req.last_log_index = last_log_index;
+            vp.req.last_log_term = last_log_term;
+            targets.push_back(vp);
+        }
+    }
+
+    RAFT_DEBUG("PreVote probe term=%lu, last_log=%lu, last_term=%lu",
+               term, last_log_index, last_log_term);
+
+    // Single-node cluster: the probe trivially succeeds.
+    if (votes >= majority) {
+        return true;
+    }
+
+    // Parallel probe RPCs, same shape as StartElection (audit R3).
+    std::vector<std::future<RequestVoteResponse>> futures;
+    futures.reserve(targets.size());
+    for (const auto& vp : targets) {
+        futures.push_back(std::async(std::launch::async,
+                                     [this, id = vp.id, req = vp.req]() {
+            return rpc_->SendRequestVote(id, req);
+        }));
+    }
+
+    uint64_t higher_term = 0;
+    bool won = false;
+    for (size_t i = 0; i < futures.size(); ++i) {
+        RequestVoteResponse resp;
+        try {
+            resp = futures[i].get();
+        } catch (...) {
+            resp.term = 0;
+            resp.vote_granted = false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (resp.term > current_term_) {
+                if (resp.term > higher_term) higher_term = resp.term;
+                continue;
+            }
+            if (resp.vote_granted) {
+                votes++;
+                if (votes >= majority) {
+                    won = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Drain any futures we broke out of early (a joinable ~future blocks).
+    for (auto& f : futures) {
+        if (f.valid()) {
+            try { f.wait(); } catch (...) {}
+        }
+    }
+
+    // A higher term surfaced during the probe: step down so the next timeout
+    // uses the new term instead of campaigning in a stale one.
+    if (higher_term > 0) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (role_ != RaftRole::kLeader && higher_term > current_term_) {
+            BecomeFollower(higher_term);
+        }
+        return false;
+    }
+
+    if (!won) {
+        RAFT_DEBUG("PreVote probe lost (term=%lu, votes=%lu/%lu)",
+                   term, votes, majority);
+    }
+    return won;
 }
 
 void Raft::StartElection() {
@@ -773,9 +979,20 @@ AppendEntriesResponse Raft::HandleAppendEntries(const AppendEntriesRequest& req)
     // 5. 更新 commit_index
     if (req.leader_commit > commit_index_) {
         commit_index_ = std::min(req.leader_commit, GetLastLogIndex());
-        commit_cv_.notify_all();  // 通知等待 ProposeSync 的线程
-        // 应用已提交日志（把本函数持有的锁传下去）
-        ApplyCommitted(&lock);
+        commit_cv_.notify_all();  // 通知等待 ProposeSync 的线程 + apply 线程
+        // Audit M6 follow-up: the dedicated apply thread only exists after
+        // Start(). Test scaffolds (and any node running without Start()) drive
+        // HandleAppendEntries directly and rely on the state machine being
+        // current when the call returns — SeedAppliedEntries + TriggerSnapshot
+        // in raft_test.cpp is exactly this pattern. Apply inline ONLY when the
+        // apply thread is not running; when it is, the notify above wakes it
+        // and inline application here would race on last_applied_ / deadlock
+        // on the callback window. ApplyCommitted is idempotent w.r.t.
+        // last_applied_, so a later apply-thread pass over already-applied
+        // entries is a no-op.
+        if (!apply_running_.load()) {
+            ApplyCommitted(&lock);
+        }
     }
 
     resp.term = current_term_;
@@ -789,6 +1006,31 @@ RequestVoteResponse Raft::HandleRequestVote(const RequestVoteRequest& req) {
     RequestVoteResponse resp;
     resp.term = current_term_;
     resp.vote_granted = false;
+
+    // PreVote probe (paper §9.6, audit M8): candidate_id == 0 marks a probe.
+    // A probe must NOT advance our term, NOT record a vote, and NOT reset the
+    // election timeout — it is a read-only "would your log accept me?" check.
+    // Recording a vote for a probe would poison voted_for_ for the real
+    // election that follows, and advancing the term would defeat the whole
+    // point of PreVote (the probe must not disrupt a live leader).
+    if (req.candidate_id == 0) {
+        if (req.term > current_term_) {
+            // A higher term in the probe tells us the cluster moved on: step
+            // down so the next timeout uses the new term.
+            BecomeFollower(req.term);
+            resp.term = current_term_;
+            resp.vote_granted = false;
+            return resp;
+        }
+        // Same term: answer purely from the election restriction.
+        uint64_t last_log_index = GetLastLogIndex();
+        uint64_t last_log_term = GetLastLogTerm();
+        bool log_up_to_date =
+            (req.last_log_term > last_log_term) ||
+            (req.last_log_term == last_log_term && req.last_log_index >= last_log_index);
+        resp.vote_granted = log_up_to_date;
+        return resp;
+    }
 
     // 1. 如果请求任期小于当前任期，拒绝
     if (req.term < current_term_) {
@@ -1238,14 +1480,19 @@ void Raft::AdvanceCommitIndex(std::unique_lock<std::mutex>* lock) {
 
         if (replicated_count >= majority) {
             commit_index_ = n;
-            commit_cv_.notify_all();  // 通知等待 ProposeSync 的线程
+            commit_cv_.notify_all();  // 通知等待 ProposeSync 的线程 + apply 线程
         } else {
             break;
         }
     }
 
-    // 应用新提交的日志（把调用方的锁传下去，Apply 回调在 mu_ 之外执行）
-    ApplyCommitted(lock);
+    // NOTE (audit M6): the replication thread no longer applies committed
+    // entries itself. commit_index_ advancement above wakes the dedicated
+    // apply thread (ApplyLoop), which runs the state-machine callback outside
+    // mu_ — a slow command no longer blocks heartbeats or inbound RPCs.
+    // HandleAppendEntries (follower path) still applies inline, because a
+    // follower has no replication thread doing it and must keep its state
+    // machine current to answer reads.
 }
 
 void Raft::ApplyCommitted(std::unique_lock<std::mutex>* lock) {

@@ -233,6 +233,12 @@ struct RaftOptions {
     int election_timeout_max_ms = 300;
     int heartbeat_interval_ms = 50;
 
+    // PreVote（论文 §9.6，audit M8）：开启后节点在提升任期并发起正式
+    // RequestVote 之前，先用当前任期做一轮试探性拉票，只有多数派确认
+    // 「日志不会拒绝我」才真正参选。避免分区恢复/重启节点用自增任期
+    // 打扰现存 leader。代价是每次选举多一个 RTT。默认关闭。
+    bool prevote_enabled = false;
+
     // 日志
     size_t max_log_entries_per_append = 100;  // 每次 AppendEntries 最多发送条目数
     size_t max_log_size = 64 * 1024 * 1024;   // 日志总大小限制（64MB）
@@ -349,6 +355,11 @@ private:
     // 选举
     void StartElection();
     void HandleElectionTimeout();
+    // PreVote 试探阶段（论文 §9.6）：用当前任期发一轮 RequestVote，但收到
+    // 多数派「会投票」的答复后 NOT 提升任期、NOT 成为 candidate——只是确认
+    // 「如果我现在参选能赢」。返回 true 表示可以放心进入正式选举。
+    // 必须在 mu_ 之外调用（与 StartElection 相同的锁纪律）。
+    bool RunPreVote();
 
     // 心跳 / 日志复制
     void SendHeartbeat();
@@ -362,6 +373,10 @@ private:
     // （慢 apply 不能阻塞心跳），函数会在回调前 unlock、回调后 lock。
     // 传 nullptr 表示调用方未持锁，函数自行加锁。
     void ApplyCommitted(std::unique_lock<std::mutex>* lock = nullptr);
+
+    // 独立 apply 线程主体（audit M6）：等待 commit_cv_ 唤醒，把已提交日志
+    // 应用到状态机。由 Start() 启动、Stop() 唤醒并 join。
+    void ApplyLoop();
 
     // 日志管理
     uint64_t GetLastLogIndex() const;
@@ -467,6 +482,25 @@ private:
     // test scaffold) would otherwise persist to "./raft_state.dat" from the
     // current working directory on destruction -- polluting the repo root.
     bool initialized_{false};
+
+    // ─── PreVote（论文 §9.6，audit M8） ───
+    // true 时，节点在真正提升任期并发起 RequestVote 之前，先用 term=当前任期
+    // 发一轮「试探性拉票」：只有收到多数派「日志不会拒绝我」的答复，才进入
+    // BecomeCandidate。这避免了网络分区恢复/重启的节点用不断自增的任期打扰
+    // 现存 leader（旧行为：每次自增任期都让全集群重新选举一轮）。
+    // 默认关闭以保持既有行为；开启后选举多一个 RTT 的延迟。
+    bool prevote_enabled_ = false;
+
+    // ─── 独立 apply 线程（audit M6） ───
+    // 已提交日志的状态机应用从心跳/复制线程剥离到专用线程：ReplicateLog /
+    // HandleAppendEntries 只推进 commit_index_ 并 notify，apply 线程被
+    // commit_cv_ 唤醒后在 mu_ 之外执行状态机回调。慢速命令（大事务、磁盘
+    // 抖动的 follower）不再阻塞心跳发送与入站 RPC 处理。
+    std::thread apply_thread_;
+    std::atomic<bool> apply_running_{false};
+    // apply 线程正在执行的条目数（>0 时 Stop() 需等待其完成，避免状态机
+    // 在析构后仍被回调）。
+    std::atomic<int> apply_inflight_{0};
 
     // 选举超时
     std::chrono::steady_clock::time_point last_heartbeat_;
