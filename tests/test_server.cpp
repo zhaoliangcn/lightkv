@@ -1,4 +1,4 @@
-#include "test_paths.h"
+﻿#include "test_paths.h"
 #include "lightkv/db.h"
 #include "lightkv/server.h"
 #include "lightkv/client.h"
@@ -18,7 +18,7 @@ int main() {
     // Unbuffered stdout so progress is visible even if the process aborts
     setvbuf(stdout, nullptr, _IONBF, 0);
 
-    std::string db_path = LIGHTKV_TEST_TMP "/lightkv_server_test";
+    std::string db_path = lightkv_test_tmp() + "/lightkv_server_test";
     
     // Clean up previous test data
     lightkv_remove_tree(db_path);
@@ -595,9 +595,9 @@ int main() {
     // nothing was ever registered as a slave and feed_replication() returned on
     // its first line.
     {
-        const std::string m_db = LIGHTKV_TEST_TMP "/lightkv_repl_master";
-        const std::string r_db = LIGHTKV_TEST_TMP "/lightkv_repl_replica";
-const std::string e_db = LIGHTKV_TEST_TMP "/lightkv_repl_empty";
+        const std::string m_db = lightkv_test_tmp() + "/lightkv_repl_master";
+        const std::string r_db = lightkv_test_tmp() + "/lightkv_repl_replica";
+const std::string e_db = lightkv_test_tmp() + "/lightkv_repl_empty";
         lightkv_remove_tree(m_db);
         lightkv_remove_tree(r_db);
 

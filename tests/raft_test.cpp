@@ -225,7 +225,7 @@ static void SeedAppliedEntries(Raft* raft, int n) {
 // A state machine that cannot snapshot must cause TriggerSnapshot() to fail and
 // must NOT compact the log.
 void TestSnapshotRefusedWhenStateMachineCannotSnapshot() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_raft_snapshot_null";
+    std::string dir = lightkv_test_tmp() + "/lightkv_raft_snapshot_null";
     lightkv_remove_tree(dir);
 
     NullSnapshotSM sm;
@@ -264,7 +264,7 @@ void TestSnapshotRefusedWhenStateMachineCannotSnapshot() {
 // A working state machine must still be able to snapshot and compact 鈥?the fix
 // must not disable legitimate snapshots.
 void TestSnapshotCompactsWhenStateMachineWorks() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_raft_snapshot_ok";
+    std::string dir = lightkv_test_tmp() + "/lightkv_raft_snapshot_ok";
     lightkv_remove_tree(dir);
 
     WorkingSnapshotSM sm;
@@ -296,7 +296,7 @@ void TestSnapshotCompactsWhenStateMachineWorks() {
 // An empty InstallSnapshot payload must be rejected rather than truncating the
 // follower's log without replacing its state.
 void TestEmptyInstallSnapshotRejected() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_raft_install_empty";
+    std::string dir = lightkv_test_tmp() + "/lightkv_raft_install_empty";
     lightkv_remove_tree(dir);
 
     NullSnapshotSM sm;
@@ -337,7 +337,7 @@ void TestEmptyInstallSnapshotRejected() {
 // no baseline: it could neither ship a snapshot to a lagging follower nor safely
 // compact again. SavePersistentState() used to hardcode the snapshot fields to 0.
 void TestSnapshotSurvivesRestart() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_raft_snapshot_restart";
+    std::string dir = lightkv_test_tmp() + "/lightkv_raft_snapshot_restart";
     lightkv_remove_tree(dir);
 
     std::string payload;
@@ -384,7 +384,7 @@ void TestSnapshotSurvivesRestart() {
 // Installing a snapshot must leave the node with a consistent baseline, and
 // replaying the same snapshot must not rewind the state machine.
 void TestInstallSnapshotRecordsBaselineAndIsIdempotent() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_raft_install_baseline";
+    std::string dir = lightkv_test_tmp() + "/lightkv_raft_install_baseline";
     lightkv_remove_tree(dir);
 
     CountingSnapshotSM sm;
@@ -455,7 +455,7 @@ void TestInstallSnapshotRecordsBaselineAndIsIdempotent() {
 // baseline through InstallSnapshot, and dropping entries their leader may still
 // need would strand a third node.
 void TestFollowerDoesNotCompactLog() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_raft_follower_nocompact";
+    std::string dir = lightkv_test_tmp() + "/lightkv_raft_follower_nocompact";
     lightkv_remove_tree(dir);
 
     WorkingSnapshotSM sm;
@@ -513,7 +513,7 @@ static RaftOptions MakeClusterOptions(uint64_t node_id) {
 // too far behind" test was written as "follower needs entries", and
 // SendSnapshotToFollower() was declared but never defined.
 void TestLeaderShipsSnapshotToLaggingFollower() {
-    const std::string base = std::string(LIGHTKV_TEST_TMP) + "/lightkv_raft_lag";
+    const std::string base = lightkv_test_tmp() + "/lightkv_raft_lag";
     lightkv_remove_tree(base);
 
     RoutingRPC rpc;
@@ -634,7 +634,7 @@ void TestLeaderShipsSnapshotToLaggingFollower() {
 // while it had applied nothing. That is silent divergence, not a lost error
 // message.
 void TestFailedInstallIsReportedAndNonDestructive() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_raft_install_fail";
+    std::string dir = lightkv_test_tmp() + "/lightkv_raft_install_fail";
     lightkv_remove_tree(dir);
 
     CountingSnapshotSM sm;
@@ -717,7 +717,7 @@ static RaftOptions MakeChunkOptions(uint64_t node_id, size_t chunk, size_t budge
 // A chunked transfer must reassemble to exactly the original payload and apply
 // it once, no matter how it was sliced.
 void TestChunkedSnapshotRoundTrip() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_chunk_rt";
+    std::string dir = lightkv_test_tmp() + "/lightkv_chunk_rt";
     lightkv_remove_tree(dir);
 
     CountingSnapshotSM sm;
@@ -771,7 +771,7 @@ void TestChunkedSnapshotRoundTrip() {
 // A resumed transfer must not duplicate bytes: a chunk the follower already has
 // is re-sent after a torn write.
 void TestChunkedSnapshotResumesWithoutDuplicating() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_chunk_resume";
+    std::string dir = lightkv_test_tmp() + "/lightkv_chunk_resume";
     lightkv_remove_tree(dir);
 
     CountingSnapshotSM sm;
@@ -822,7 +822,7 @@ void TestChunkedSnapshotResumesWithoutDuplicating() {
 
 // Every rejection path: oversize, gap, and inconsistent arithmetic.
 void TestChunkedSnapshotRejectsBadInput() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_chunk_reject";
+    std::string dir = lightkv_test_tmp() + "/lightkv_chunk_reject";
     lightkv_remove_tree(dir);
 
     CountingSnapshotSM sm;
@@ -850,7 +850,7 @@ void TestChunkedSnapshotRejectsBadInput() {
     tight.max_snapshot_size = 1024;
     {
         Raft guarded(tight, &sm, &rpc);
-        assert(guarded.Initialize(LIGHTKV_TEST_TMP "/lightkv_chunk_tight").ok());
+        assert(guarded.Initialize(lightkv_test_tmp() + "/lightkv_chunk_tight").ok());
         InstallSnapshotChunkRequest req = base(4096);
         auto resp = guarded.HandleInstallSnapshotChunk(req);
         if (!resp.rejected) {
@@ -859,7 +859,7 @@ void TestChunkedSnapshotRejectsBadInput() {
         assert(resp.rejected);
         assert(resp.accepted_len == 0);
     }
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_chunk_tight");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_chunk_tight");
 
     // Zero total size.
     auto zero = raft.HandleInstallSnapshotChunk(base(0));
@@ -897,7 +897,7 @@ void TestChunkedSnapshotRejectsBadInput() {
 // A newer snapshot supersedes a half-finished one; splicing them would produce
 // an image that belongs to neither.
 void TestChunkedSnapshotIdentityChangeDiscardsPartial() {
-    std::string dir = LIGHTKV_TEST_TMP "/lightkv_chunk_identity";
+    std::string dir = lightkv_test_tmp() + "/lightkv_chunk_identity";
     lightkv_remove_tree(dir);
 
     CountingSnapshotSM sm;

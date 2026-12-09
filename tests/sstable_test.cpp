@@ -17,7 +17,7 @@ constexpr uint64_t SNAP_LATEST = UINT64_MAX;
 }  // namespace
 
 void TestBuildAndRead() {
-    std::string filename = LIGHTKV_TEST_TMP "/lightkv_test_sstable.sst";
+    std::string filename = lightkv_test_tmp() + "/lightkv_test_sstable.sst";
     ::unlink(filename.c_str());
 
     lightkv::Options opts;
@@ -72,7 +72,7 @@ void TestBuildAndRead() {
 // at an arbitrary snapshot. This is the capability the internal-key format
 // exists for.
 void TestVersionedReadAtSnapshot() {
-    std::string filename = LIGHTKV_TEST_TMP "/lightkv_test_sstable_versions.sst";
+    std::string filename = lightkv_test_tmp() + "/lightkv_test_sstable_versions.sst";
     ::unlink(filename.c_str());
 
     lightkv::Options opts;
@@ -148,7 +148,7 @@ void TestVersionedReadAtSnapshot() {
 // A deletion must be persisted as a value type, not as an empty value, so that
 // it can shadow older versions without hiding "empty string" values.
 void TestDeletionTypePersisted() {
-    std::string filename = LIGHTKV_TEST_TMP "/lightkv_test_sstable_delete.sst";
+    std::string filename = lightkv_test_tmp() + "/lightkv_test_sstable_delete.sst";
     ::unlink(filename.c_str());
 
     lightkv::Options opts;
@@ -225,7 +225,7 @@ void TestInternalKeyOrdering() {
 }
 
 void TestSSTableIterator() {
-    std::string filename = LIGHTKV_TEST_TMP "/lightkv_test_sstable_iter.sst";
+    std::string filename = lightkv_test_tmp() + "/lightkv_test_sstable_iter.sst";
     ::unlink(filename.c_str());
 
     lightkv::Options opts;
@@ -270,7 +270,7 @@ void TestSSTableIterator() {
 }
 
 void TestSSTableIteratorSeek() {
-    std::string filename = LIGHTKV_TEST_TMP "/lightkv_test_sstable_seek.sst";
+    std::string filename = lightkv_test_tmp() + "/lightkv_test_sstable_seek.sst";
     ::unlink(filename.c_str());
 
     lightkv::Options opts;
@@ -320,7 +320,7 @@ void TestSSTableIteratorSeek() {
 }
 
 void TestSSTableBloomFilter() {
-    std::string filename = LIGHTKV_TEST_TMP "/lightkv_test_sstable_bloom.sst";
+    std::string filename = lightkv_test_tmp() + "/lightkv_test_sstable_bloom.sst";
     ::unlink(filename.c_str());
 
     lightkv::Options opts;
@@ -380,7 +380,7 @@ void TestSSTableBloomFilter() {
 }
 
 void TestSSTableEmpty() {
-    std::string filename = LIGHTKV_TEST_TMP "/lightkv_test_sstable_empty.sst";
+    std::string filename = lightkv_test_tmp() + "/lightkv_test_sstable_empty.sst";
     ::unlink(filename.c_str());
 
     lightkv::Options opts;
@@ -435,7 +435,7 @@ void TestRejectsLegacyFormat() {
 // Many data blocks: block selection uses the index block, so a seek bug only
 // shows up once a file spans several blocks.
 void TestMultiBlockSeek() {
-    std::string filename = LIGHTKV_TEST_TMP "/lightkv_test_sstable_multiblock.sst";
+    std::string filename = lightkv_test_tmp() + "/lightkv_test_sstable_multiblock.sst";
     ::unlink(filename.c_str());
 
     lightkv::Options opts;

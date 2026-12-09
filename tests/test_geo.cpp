@@ -1,4 +1,4 @@
-#include "test_paths.h"
+﻿#include "test_paths.h"
 #include "lightkv/db.h"
 #include "lightkv/server.h"
 #include "lightkv/client.h"
@@ -19,7 +19,7 @@ static int failed = 0;
 } while(0)
 
 int main() {
-    std::string db_path = LIGHTKV_TEST_TMP "/lightkv_geo_test";
+    std::string db_path = lightkv_test_tmp() + "/lightkv_geo_test";
     lightkv_remove_tree(db_path);
 
     Options opts;

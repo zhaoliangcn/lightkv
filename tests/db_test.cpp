@@ -17,12 +17,12 @@
 
 void TestBasicOperations() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_db";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_db";
     options.create_if_missing = true;
     options.memtable_size = 1024 * 1024; // 1MB for testing
 
     // Clean up previous test data
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_db");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_db");
 
     lightkv::DB* db = nullptr;
     auto s = lightkv::DB::Open(options, &db);
@@ -71,15 +71,15 @@ void TestBasicOperations() {
     delete db;
 
     // Clean up
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_db");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_db");
 }
 
 void TestPersistence() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_db2";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_db2";
     options.create_if_missing = true;
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_db2");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_db2");
 
     // Write some data
     {
@@ -137,16 +137,16 @@ void TestPersistence() {
         delete db;
     }
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_db2");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_db2");
 }
 
 void TestIterator() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_iter";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_iter";
     options.create_if_missing = true;
     options.memtable_size = 1024 * 1024;
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_iter");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_iter");
 
     lightkv::DB* db = nullptr;
     auto s = lightkv::DB::Open(options, &db);
@@ -244,16 +244,16 @@ void TestIterator() {
     }
 
     delete db;
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_iter");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_iter");
 }
 
 void TestIteratorWithSSTable() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_iter_sst";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_iter_sst";
     options.create_if_missing = true;
     options.memtable_size = 1024 * 100; // Small memtable to trigger flush
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_iter_sst");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_iter_sst");
 
     lightkv::DB* db = nullptr;
     auto s = lightkv::DB::Open(options, &db);
@@ -283,17 +283,17 @@ void TestIteratorWithSSTable() {
     }
 
     delete db;
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_iter_sst");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_iter_sst");
 }
 
 void TestCompaction() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_compact";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_compact";
     options.create_if_missing = true;
     options.memtable_size = 1024 * 10; // 10KB to trigger flush more easily
     options.l0_file_num_trigger = 4;
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_compact");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_compact");
 
     lightkv::DB* db = nullptr;
     auto s = lightkv::DB::Open(options, &db);
@@ -336,16 +336,16 @@ void TestCompaction() {
     (void)stats;  // suppress unused variable warning
 
     delete db;
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_compact");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_compact");
 }
 
 void TestGetStats() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_stats";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_stats";
     options.create_if_missing = true;
     options.memtable_size = 1024 * 1024;
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_stats");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_stats");
 
     lightkv::DB* db = nullptr;
     auto s = lightkv::DB::Open(options, &db);
@@ -371,15 +371,15 @@ void TestGetStats() {
     assert(stats.total_deletes == 1);  // 1 delete
 
     delete db;
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_stats");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_stats");
 }
 
 void TestEmptyDB() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_empty";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_empty";
     options.create_if_missing = true;
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_empty");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_empty");
 
     lightkv::DB* db = nullptr;
     auto s = lightkv::DB::Open(options, &db);
@@ -403,16 +403,16 @@ void TestEmptyDB() {
     }
 
     delete db;
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_empty");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_empty");
 }
 
 void TestMultipleReopen() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_reopen";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_reopen";
     options.create_if_missing = true;
     options.memtable_size = 1024 * 1024;
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_reopen");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_reopen");
 
     // Write, close, reopen, verify - multiple times
     for (int round = 0; round < 5; ++round) {
@@ -452,16 +452,16 @@ void TestMultipleReopen() {
         delete db;
     }
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_reopen");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_reopen");
 }
 
 void TestOverwriteAndDelete() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_overwrite";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_overwrite";
     options.create_if_missing = true;
     options.memtable_size = 1024 * 1024;
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_overwrite");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_overwrite");
 
     lightkv::DB* db = nullptr;
     auto s = lightkv::DB::Open(options, &db);
@@ -488,17 +488,17 @@ void TestOverwriteAndDelete() {
     assert(value == "new_value");
 
     delete db;
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_overwrite");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_overwrite");
 }
 
 void TestIteratorAfterCompaction() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_iter_compact";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_iter_compact";
     options.create_if_missing = true;
     options.memtable_size = 1024 * 50; // Very small to trigger many flushes
     options.l0_file_num_trigger = 2;
 
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_iter_compact");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_iter_compact");
 
     lightkv::DB* db = nullptr;
     auto s = lightkv::DB::Open(options, &db);
@@ -544,7 +544,7 @@ void TestIteratorAfterCompaction() {
     }
 
     delete db;
-    lightkv_remove_tree(LIGHTKV_TEST_TMP "/lightkv_test_iter_compact");
+    lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_test_iter_compact");
 }
 
 // Regression test for the "newest write silently lost during compaction" bug.
@@ -557,7 +557,7 @@ void TestIteratorAfterCompaction() {
 void TestCompactionKeepsNewestVersion() {
     const int kRounds = 40;
     const int kKeys = 16;
-    std::string db_path = LIGHTKV_TEST_TMP "/lightkv_test_newest_wins";
+    std::string db_path = lightkv_test_tmp() + "/lightkv_test_newest_wins";
     lightkv_remove_tree(db_path);
 
     lightkv::Options options;
@@ -673,7 +673,7 @@ void TestCompactionKeepsNewestVersion() {
 // v1 is flushed to disk BEFORE the snapshot is taken; v2 is flushed after.
 // Reading at the snapshot must return v1 even though v2 lives in a newer file.
 void TestSnapshotReadIsolation() {
-    std::string db_path = LIGHTKV_TEST_TMP "/lightkv_test_snapshot";
+    std::string db_path = lightkv_test_tmp() + "/lightkv_test_snapshot";
     lightkv_remove_tree(db_path);
 
     lightkv::Options options;
@@ -766,7 +766,7 @@ void TestSnapshotReadIsolation() {
 // DELRANGE must report how many live keys it shadowed, and a second identical
 // range must report 0 (the keys are already gone).
 void TestDeleteRangeReportsCount() {
-    std::string db_path = LIGHTKV_TEST_TMP "/lightkv_test_delrange_count";
+    std::string db_path = lightkv_test_tmp() + "/lightkv_test_delrange_count";
     lightkv_remove_tree(db_path);
 
     lightkv::Options options;
@@ -850,8 +850,8 @@ void TestDeleteRangeReportsCount() {
 //   3. consistency, since a concurrent compaction could add or unlink a file
 //      between the copy and the manifest write
 void TestBackupIsRestorable() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_backup_src";
-    const std::string backup_path = LIGHTKV_TEST_TMP "/lightkv_backup_dst";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_backup_src";
+    const std::string backup_path = lightkv_test_tmp() + "/lightkv_backup_dst";
     lightkv_remove_tree(db_path);
     lightkv_remove_tree(backup_path);
     lightkv_remove_tree(backup_path + ".tmp");
@@ -978,7 +978,7 @@ void TestBackupIsRestorable() {
 // A backup must not corrupt a pre-existing backup when it fails, and must not
 // accept a target that would make it delete the live database.
 void TestBackupGuards() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_backup_guard_src";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_backup_guard_src";
     lightkv_remove_tree(db_path);
 
     lightkv::Options options;
@@ -1005,7 +1005,7 @@ void TestBackupGuards() {
     assert(!impl->Backup("").ok());
 
     // Re-running over an existing backup replaces it atomically.
-    const std::string backup_path = LIGHTKV_TEST_TMP "/lightkv_backup_guard_dst";
+    const std::string backup_path = lightkv_test_tmp() + "/lightkv_backup_guard_dst";
     lightkv_remove_tree(backup_path);
     assert(impl->Backup(backup_path).ok());
     assert(db->Put(lightkv::WriteOptions(), "k2", "v2").ok());
@@ -1032,7 +1032,7 @@ void TestBackupGuards() {
 // ships no WAL by design, so that write existed only in memory: Backup returned
 // OK and the restored copy came back with no data at all.
 void TestBackupAfterSingleWrite() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_backup_single_write";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_backup_single_write";
     const std::string backup_path = db_path + "_bk";
     lightkv_remove_tree(db_path);
     lightkv_remove_tree(backup_path);
@@ -1108,8 +1108,8 @@ void TestBackupAfterSingleWrite() {
 // budget: if retries were unbounded they would exhaust it, the next id would
 // succeed, and the assertions below would catch exactly that.
 void TestFlushFailureIsReported() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_flushfail_db";
-    const std::string backup_path = LIGHTKV_TEST_TMP "/lightkv_flushfail_bak";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_flushfail_db";
+    const std::string backup_path = lightkv_test_tmp() + "/lightkv_flushfail_bak";
     lightkv_remove_tree(db_path);
     lightkv_remove_tree(backup_path);
 
@@ -1213,9 +1213,9 @@ void TestFlushFailureIsReported() {
 // and the WAL stays, so the worst case is a slow restart rather than a missing
 // range of acknowledged writes.
 void TestManifestFailureKeepsDataRecoverable() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_manifestfail_db";
-    const std::string backup_path = LIGHTKV_TEST_TMP "/lightkv_manifestfail_bak";
-    const std::string backup_path2 = LIGHTKV_TEST_TMP "/lightkv_manifestfail_bak2";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_manifestfail_db";
+    const std::string backup_path = lightkv_test_tmp() + "/lightkv_manifestfail_bak";
+    const std::string backup_path2 = lightkv_test_tmp() + "/lightkv_manifestfail_bak2";
     lightkv_remove_tree(db_path);
     lightkv_remove_tree(backup_path);
     lightkv_remove_tree(backup_path2);
@@ -1374,7 +1374,7 @@ void TestManifestFailureKeepsDataRecoverable() {
 //     falls between "cw0_2" and "cw0_3") used to come back NotFound while the
 //     same files iterated over them happily.
 void TestConcurrentWritePath() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_test_concurrent_write";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_test_concurrent_write";
     lightkv_remove_tree(db_path);
 
     lightkv::Options options;
@@ -1446,7 +1446,7 @@ void TestConcurrentWritePath() {
 // object out from under Server. It must drop everything -- memtable, SSTables,
 // vlog and sequence state -- and leave a database that still works.
 void TestClearWipesEverything() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_clear_test";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_clear_test";
     lightkv_remove_tree(db_path);
 
     lightkv::Options options;
@@ -1531,7 +1531,7 @@ void TestClearWipesEverything() {
 // produce several L0 files.
 void TestCompactionBackpressure() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_test_backpressure";
+    options.db_path = lightkv_test_tmp() + "/lightkv_test_backpressure";
     options.l0_file_num_trigger = 2;           // compaction after 2 L0 files
     options.l0_slowdown_trigger = 2;
     options.l0_stop_trigger = 3;
@@ -1589,7 +1589,7 @@ void TestCompactionBackpressure() {
 // Manifest directly: a fold is Manifest's own behaviour, and driving it through
 // DB would cost one flush-and-close per record.
 void TestManifestAppendLogFolds() {
-    const std::string dir = LIGHTKV_TEST_TMP "/lightkv_manifest_fold";
+    const std::string dir = lightkv_test_tmp() + "/lightkv_manifest_fold";
     lightkv_remove_tree(dir);
     {
         std::error_code ec;
@@ -1685,7 +1685,7 @@ void TestManifestAppendLogFolds() {
 // file 1 is snapshot-ed, then compacted from L0 into file 2, then an append
 // replays the stale add.
 void TestManifestSnapshotDropsStagedRecords() {
-    const std::string dir = LIGHTKV_TEST_TMP "/lightkv_manifest_staged";
+    const std::string dir = lightkv_test_tmp() + "/lightkv_manifest_staged";
     lightkv_remove_tree(dir);
     {
         std::error_code ec;
@@ -1734,7 +1734,7 @@ void TestManifestSnapshotDropsStagedRecords() {
 // loss count was unstable. InsertIntoLevel now inserts in key order.
 void TestL1InterleavedDomainsStayReadable() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_l1_order";
+    options.db_path = lightkv_test_tmp() + "/lightkv_l1_order";
     options.l0_file_num_trigger = 2;     // compact as soon as 2 L0 files exist
     options.l0_compaction_max_files = 1; // take ONE oldest file per round
     options.max_level = 4;
@@ -1756,7 +1756,7 @@ void TestL1InterleavedDomainsStayReadable() {
     // Backup forces a flush of the active memtable: one L0 file per call, and
     // the flush schedules the L0->L1 round that drains one oldest file.
     auto flush_one = [&](const char* tag) {
-        assert(db->Backup(std::string(LIGHTKV_TEST_TMP) + "/lightkv_l1_order_bk_" +
+        assert(db->Backup(lightkv_test_tmp() + "/lightkv_l1_order_bk_" +
                           tag).ok());
         assert(impl->WaitForBackgroundIdle(30000));
     };
@@ -1795,7 +1795,7 @@ void TestL1InterleavedDomainsStayReadable() {
 
     lightkv_remove_tree(options.db_path);
     for (const char* tag : {"z1", "z2", "a", "m"})
-        lightkv_remove_tree(std::string(LIGHTKV_TEST_TMP) + "/lightkv_l1_order_bk_" + tag);
+        lightkv_remove_tree(lightkv_test_tmp() + "/lightkv_l1_order_bk_" + tag);
     std::cout << "[Test] Interleaved L0->L1 compaction rounds keep every key readable"
               << std::endl;
 }
@@ -1805,7 +1805,7 @@ void TestL1InterleavedDomainsStayReadable() {
 // leaving their contents unread would lose data silently.
 void TestL0CompactionKeepsUnpickedFiles() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_l0_batch";
+    options.db_path = lightkv_test_tmp() + "/lightkv_l0_batch";
     options.memtable_size = 16 * 1024;   // many small flushes -> many L0 files
     options.l0_file_num_trigger = 2;     // compact aggressively
     options.l0_compaction_max_files = 2; // force the batch cap well below the pile
@@ -1856,7 +1856,7 @@ void TestL0CompactionKeepsUnpickedFiles() {
 // A damaged SSTable must be reported as damage, never as an ordinary miss.
 void TestCorruptSSTableIsReported() {
     lightkv::Options options;
-    options.db_path = LIGHTKV_TEST_TMP "/lightkv_corrupt";
+    options.db_path = lightkv_test_tmp() + "/lightkv_corrupt";
     options.create_if_missing = true;
     options.paranoid_checks = true;   // turn the CRC check on
     lightkv_remove_tree(options.db_path);
@@ -1951,7 +1951,7 @@ void TestCorruptSSTableIsReported() {
 // which is invisible in any test that deletes while the value is still in the
 // memtable.
 void TestDeleteAfterFlushStaysDeleted() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_test_delete_after_flush";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_test_delete_after_flush";
     const std::string backup_path = db_path + "_bk";
     lightkv_remove_tree(db_path);
     lightkv_remove_tree(backup_path);
@@ -2014,7 +2014,7 @@ void TestLevelCountBeyondArray() {
     // usable level count. 1300 writes is just enough to cross the engine's
     // 1024-write flush check, which is what makes it walk the level array.
     const int kCases[] = {9, 0};
-    const std::string base = LIGHTKV_TEST_TMP "/lightkv_test_levelcount";
+    const std::string base = lightkv_test_tmp() + "/lightkv_test_levelcount";
 
     for (int max_level : kCases) {
         const std::string db_path = base + "_" + std::to_string(max_level);
@@ -2081,7 +2081,7 @@ void TestLevelCountBeyondArray() {
 // memtable and waits for it, and so adds exactly one L0 file.
 void TestL0TriggerBoundary() {
     const int kTrigger = 3;
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_test_l0_trigger";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_test_l0_trigger";
     const std::string backup_path = db_path + "_bk";
     lightkv_remove_tree(db_path);
     lightkv_remove_tree(backup_path);

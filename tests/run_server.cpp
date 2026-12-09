@@ -1,4 +1,4 @@
-#include "test_paths.h"
+﻿#include "test_paths.h"
 #include "lightkv/db.h"
 #include "lightkv/server.h"
 #include <iostream>
@@ -6,7 +6,7 @@
 #include <chrono>
 
 int main() {
-    std::string db_path = LIGHTKV_TEST_TMP "/lightkv_stress";
+    std::string db_path = lightkv_test_tmp() + "/lightkv_stress";
     lightkv_remove_tree(db_path);
 
     lightkv::Options opts;

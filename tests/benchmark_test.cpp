@@ -1,4 +1,4 @@
-#include "test_paths.h"
+﻿#include "test_paths.h"
 #include "lightkv/db.h"
 #include <chrono>
 #include <iostream>
@@ -224,7 +224,7 @@ BenchmarkResult RunMixedWorkload(lightkv::DB* db, size_t n) {
 }
 
 int main() {
-    const char* db_path = LIGHTKV_TEST_TMP "/lightkv_bench";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_bench";
     lightkv_remove_tree(db_path);
 
     lightkv::Options opts;

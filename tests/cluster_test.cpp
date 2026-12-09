@@ -1,4 +1,4 @@
-// Cluster-mode (Raft) integration test.
+﻿// Cluster-mode (Raft) integration test.
 //
 // Regression context: in --cluster mode only SET and DEL were routed through the
 // Raft log. Every other mutating command (HSET/LPUSH/ZADD/INCR/...) wrote
@@ -96,7 +96,7 @@ public:
 };
 
 int main() {
-    const std::string db_path = LIGHTKV_TEST_TMP "/lightkv_cluster_test";
+    const std::string db_path = lightkv_test_tmp() + "/lightkv_cluster_test";
     lightkv_remove_tree(db_path);
 
     Options db_opts;
@@ -369,7 +369,7 @@ int main() {
         CHECK("DecodeStateImage round-trips", ds.ok() && !decoded.empty());
 
         const std::string follower_path =
-            std::string(LIGHTKV_TEST_TMP) + "/lightkv_cluster_follower";
+            lightkv_test_tmp() + "/lightkv_cluster_follower";
         lightkv_remove_tree(follower_path);
         Options follower_opts;
         follower_opts.db_path = follower_path;
@@ -427,7 +427,7 @@ int main() {
     // is a round number precisely to catch that.
     {
         const std::string big_path =
-            std::string(LIGHTKV_TEST_TMP) + "/lightkv_cluster_bigsnap";
+            lightkv_test_tmp() + "/lightkv_cluster_bigsnap";
         lightkv_remove_tree(big_path);
         Options big_opts;
         big_opts.db_path = big_path;

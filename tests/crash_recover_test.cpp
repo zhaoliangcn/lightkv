@@ -1,4 +1,4 @@
-// A crash must not hide the writes that landed after the last flush.
+﻿// A crash must not hide the writes that landed after the last flush.
 //
 // Initialize() replays every surviving WAL and raises last_seq_ to cover each
 // record it read. Then it loads MANIFEST and used to store manifest_.last_seq
@@ -27,8 +27,8 @@ namespace {
 
 constexpr int kBeforeFlush = 5000;
 constexpr int kAfterFlush = 5000;
-const std::string kDbPath = LIGHTKV_TEST_TMP "/lightkv_crash_recover_db";
-const std::string kBackupPath = LIGHTKV_TEST_TMP "/lightkv_crash_recover_bak";
+const std::string kDbPath = lightkv_test_tmp() + "/lightkv_crash_recover_db";
+const std::string kBackupPath = lightkv_test_tmp() + "/lightkv_crash_recover_bak";
 
 lightkv::Options MakeOptions() {
     lightkv::Options options;
