@@ -169,8 +169,11 @@ bool RaftServer::DeserializeAppendEntries(const Slice& data, AppendEntriesReques
     if (!need(40)) return false;
     for (int i = 0; i < 5; ++i) {
         v64[i] = 0;
-        for (int b = 7; b >= 0; --b) {
-            v64[i] = (v64[i] << 8) | static_cast<uint8_t>(data.data()[off + b]);
+        // Big-endian read: data[off] is the MOST significant byte, matching
+        // SerializeAppendEntries' put64 which emits the high byte first.
+        for (int b = 0; b < 8; ++b) {
+            v64[i] |= static_cast<uint64_t>(static_cast<uint8_t>(data.data()[off + b]))
+                      << ((7 - b) * 8);
         }
         off += 8;
     }
@@ -182,8 +185,9 @@ bool RaftServer::DeserializeAppendEntries(const Slice& data, AppendEntriesReques
 
     if (!need(4)) return false;
     uint32_t entry_count = 0;
-    for (int b = 3; b >= 0; --b) {
-        entry_count = (entry_count << 8) | static_cast<uint8_t>(data.data()[off + b]);
+    for (int b = 0; b < 4; ++b) {
+        entry_count |= static_cast<uint32_t>(static_cast<uint8_t>(data.data()[off + b]))
+                       << ((3 - b) * 8);
     }
     off += 4;
 
@@ -195,14 +199,21 @@ bool RaftServer::DeserializeAppendEntries(const Slice& data, AppendEntriesReques
     for (uint32_t i = 0; i < entry_count; ++i) {
         if (!need(4)) return false;
         uint32_t entry_len = 0;
-        for (int b = 3; b >= 0; --b) {
-            entry_len = (entry_len << 8) | static_cast<uint8_t>(data.data()[off + b]);
+        // Big-endian read, matching the put32 length prefix above.
+        for (int b = 0; b < 4; ++b) {
+            entry_len |= static_cast<uint32_t>(static_cast<uint8_t>(data.data()[off + b]))
+                         << ((3 - b) * 8);
         }
         off += 4;
         if (!need(entry_len)) return false;
         RaftLogEntry entry;
-        if (!RaftLogEntry::TryDeserialize(data.data(), data.size(), &entry, entry_len))
+        // The entry bytes start at `off` (just past its 4-byte length prefix),
+        // not at the beginning of the wire message — pass the correct pointer
+        // so the decoder reads THIS entry, not the AppendEntries header.
+        if (!RaftLogEntry::TryDeserialize(data.data() + off, entry_len, &entry,
+                                          entry_len))
             return false;
+        off += entry_len;
         out->entries.push_back(std::move(entry));
     }
     return true;
@@ -226,9 +237,15 @@ bool RaftServer::DeserializeAppendEntriesResp(const Slice& data, AppendEntriesRe
     // conflict_index(8) = 25 bytes minimum.
     if (data.size() < 25) return false;
     size_t off = 0;
+    // Big-endian read: data[off] is the MOST significant byte, matching
+    // SerializeAppendEntriesResp's put64 (high byte first).
     auto get64 = [&]() -> uint64_t {
         uint64_t v = 0;
-        for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
+        for (int b = 0; b < 8; ++b) {
+            v |= static_cast<uint64_t>(static_cast<uint8_t>(data.data()[off + b]))
+                 << ((7 - b) * 8);
+        }
+        off += 8;
         return v;
     };
     out->term = get64();
@@ -255,9 +272,15 @@ bool RaftServer::DeserializeRequestVote(const Slice& data, RequestVoteRequest* o
     // Bounds-checked (audit R2): 4 × u64 = 32 bytes minimum.
     if (data.size() < 32) return false;
     size_t off = 0;
+    // Big-endian read: data[off] is the MOST significant byte, matching
+    // SerializeRequestVote's put64 (high byte first).
     auto get64 = [&]() -> uint64_t {
         uint64_t v = 0;
-        for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
+        for (int b = 0; b < 8; ++b) {
+            v |= static_cast<uint64_t>(static_cast<uint8_t>(data.data()[off + b]))
+                 << ((7 - b) * 8);
+        }
+        off += 8;
         return v;
     };
     out->term = get64();
@@ -282,8 +305,14 @@ bool RaftServer::DeserializeRequestVoteResp(const Slice& data, RequestVoteRespon
     // Bounds-checked (audit R2): term(8) + vote_granted(1) = 9 bytes minimum.
     if (data.size() < 9) return false;
     size_t off = 0;
+    // Big-endian read: data[off] is the MOST significant byte, matching
+    // SerializeRequestVoteResp's put64 (high byte first).
     uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
+    for (int b = 0; b < 8; ++b) {
+        v |= static_cast<uint64_t>(static_cast<uint8_t>(data.data()[off + b]))
+             << ((7 - b) * 8);
+    }
+    off += 8;
     out->term = v;
     out->vote_granted = (data.data()[off] != 0);
     return true;
@@ -343,14 +372,22 @@ void PutU64(std::string* out, uint64_t v) {
 void PutU32(std::string* out, uint32_t v) {
     for (int i = 3; i >= 0; --i) out->push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
 }
+// Big-endian readers: data[*off] is the MOST significant byte, matching
+// PutU64/PutU32 above (high byte first). Keep these in sync with the writers.
 uint64_t GetU64(const std::string& s, size_t* off) {
     uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(s[(*off)++]);
+    for (int b = 0; b < 8; ++b) {
+        v |= static_cast<uint64_t>(static_cast<uint8_t>(s[(*off) + b])) << ((7 - b) * 8);
+    }
+    *off += 8;
     return v;
 }
 uint32_t GetU32(const std::string& s, size_t* off) {
     uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) v = (v << 8) | static_cast<uint8_t>(s[(*off)++]);
+    for (int b = 0; b < 4; ++b) {
+        v |= static_cast<uint32_t>(static_cast<uint8_t>(s[(*off) + b])) << ((3 - b) * 8);
+    }
+    *off += 4;
     return v;
 }
 
@@ -723,9 +760,15 @@ InstallSnapshotResponse RaftServer::SendInstallSnapshot(uint64_t peer_id, const 
 
     if (resp_type == RpcType::kInstallSnapshotResp && resp_body.size() >= 9) {
         size_t off = 0;
+        // Big-endian read: resp_body[off] is the MOST significant byte,
+        // matching the put64 in SendInstallSnapshot's response writer.
         auto get64 = [&]() -> uint64_t {
             uint64_t v = 0;
-            for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(resp_body[off++]);
+            for (int b = 0; b < 8; ++b) {
+                v |= static_cast<uint64_t>(static_cast<uint8_t>(resp_body[off + b]))
+                     << ((7 - b) * 8);
+            }
+            off += 8;
             return v;
         };
         resp.term = get64();
@@ -858,14 +901,24 @@ void RaftServer::HandleIncomingRPC(int conn_fd) {
             break;
         }
         size_t off = 0;
+        // Big-endian readers: body[off] is the MOST significant byte, matching
+        // SendInstallSnapshot's put64/put32 body writer.
         auto get64 = [&]() -> uint64_t {
             uint64_t v = 0;
-            for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(body[off++]);
+            for (int b = 0; b < 8; ++b) {
+                v |= static_cast<uint64_t>(static_cast<uint8_t>(body[off + b]))
+                     << ((7 - b) * 8);
+            }
+            off += 8;
             return v;
         };
         auto get32 = [&]() -> uint32_t {
             uint32_t v = 0;
-            for (int i = 0; i < 4; ++i) v = (v << 8) | static_cast<uint8_t>(body[off++]);
+            for (int b = 0; b < 4; ++b) {
+                v |= static_cast<uint32_t>(static_cast<uint8_t>(body[off + b]))
+                     << ((3 - b) * 8);
+            }
+            off += 4;
             return v;
         };
         InstallSnapshotRequest req;

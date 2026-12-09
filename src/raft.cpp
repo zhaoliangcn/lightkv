@@ -137,16 +137,8 @@ bool RaftLogEntry::TryDeserialize(const char* data, size_t data_len,
     return true;
 }
 
-RaftLogEntry RaftLogEntry::Deserialize(const Slice& slice) {
-    RaftLogEntry entry;
-    size_t off = 0;
-    entry.index = raft_encoding::GetFixed64(slice, &off);
-    entry.term = raft_encoding::GetFixed64(slice, &off);
-    entry.type = static_cast<RaftEntryType>(slice.data()[off++]);
-    uint32_t data_len = raft_encoding::GetFixed32(slice, &off);
-    entry.data.assign(slice.data() + off, data_len);
-    return entry;
-}
+// The unchecked Deserialize() was removed (audit R4/M9): it indexed the slice
+// without any validation, and every caller now goes through TryDeserialize().
 
 // ═══════════════════════════════════════════════════
 // Raft 构造函数
@@ -713,6 +705,9 @@ AppendEntriesResponse Raft::HandleAppendEntries(const AppendEntriesRequest& req)
         last_heartbeat_ = std::chrono::steady_clock::now();
     }
     leader_id_ = req.leader_id;
+    // Refresh the response term after a possible BecomeFollower() above: the
+    // snapshot taken at function entry is stale once the term advanced.
+    resp.term = current_term_;
 
     // Entries below this node's snapshot baseline no longer exist locally, so the
     // consistency check below would compare against compacted-away placeholders
@@ -805,6 +800,14 @@ RequestVoteResponse Raft::HandleRequestVote(const RequestVoteRequest& req) {
         BecomeFollower(req.term);
     }
 
+    // The response must carry the term this node is NOW in. BecomeFollower()
+    // above may have advanced current_term_, but `resp.term` was snapshotted
+    // before that — returning the stale value tells the candidate its term is
+    // still current, so it keeps campaigning in a term the cluster has already
+    // moved past (paper §5.1: a server that sees a higher term must update its
+    // own term and the RPC must reflect it).
+    resp.term = current_term_;
+
     // 3. 检查是否已经投票给其他人
     if (voted_for_ != 0 && voted_for_ != req.candidate_id) {
         return resp;
@@ -850,6 +853,8 @@ InstallSnapshotResponse Raft::HandleInstallSnapshot(const InstallSnapshotRequest
     }
 
     leader_id_ = req.leader_id;
+    // Refresh the response term after a possible BecomeFollower() above.
+    resp.term = current_term_;
 
     // An empty payload means the leader had nothing real to send. Installing it
     // would wipe this node's log without replacing its state, which is strictly
@@ -1136,15 +1141,28 @@ void Raft::ReplicateLog(bool is_heartbeat) {
         } else {
             // 快速回退：使用 conflict_term/conflict_index 优化
             if (resp.conflict_term > 0) {
-                // 在日志中查找 conflict_term 的最后一个条目
-                uint64_t conflict_last_idx = 0;
-                for (size_t idx = 0; idx < log_.size(); ++idx) {
-                    const uint64_t abs = log_base_ + idx;
-                    if (log_[idx].term == resp.conflict_term) {
-                        conflict_last_idx = abs;
-                    } else if (log_[idx].term > resp.conflict_term) {
-                        break;
+                // Find the LAST index whose term equals conflict_term (paper
+                // Figure 8: next = the index just after the last entry of the
+                // conflicting term). The log is term-ordered, so binary search
+                // for the upper bound instead of scanning linearly (audit M3):
+                // a 64MB log scanned per failed AppendEntries was quadratic
+                // behaviour under repeated conflicts.
+                //
+                // upper_bound semantics: first position with term > conflict_term.
+                size_t lo = 0, hi = log_.size();
+                while (lo < hi) {
+                    const size_t mid = lo + (hi - lo) / 2;
+                    if (log_[mid].term <= resp.conflict_term) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
                     }
+                }
+                // lo is the first index with term > conflict_term; the last
+                // entry of conflict_term is lo-1 (if it exists and matches).
+                uint64_t conflict_last_idx = 0;
+                if (lo > 0 && log_[lo - 1].term == resp.conflict_term) {
+                    conflict_last_idx = log_base_ + (lo - 1);
                 }
                 if (conflict_last_idx > 0) {
                     next_index_[i] = conflict_last_idx + 1;
@@ -1411,15 +1429,18 @@ void Raft::LoadSnapshotData() {
     fclose(fp);
     if (read_bytes != static_cast<size_t>(file_size)) return;
 
-    // GetFixed* is not bounds checked, so validate the layout up front.
-    constexpr size_t kHeaderSize = 8 + 8 + 4;
-    if (file_size <= static_cast<long>(kHeaderSize)) return;
-
-    Slice slice(buf);
+    // Bounds-checked decode (audit M9): use the validated readers instead of
+    // the raw GetFixed* helpers, and require the payload to exactly fill the
+    // file (a trailing/short payload means a torn or foreign file).
+    uint64_t snap_index = 0, snap_term = 0;
+    uint32_t data_len = 0;
     size_t off = 0;
-    uint64_t snap_index = raft_encoding::GetFixed64(slice, &off);
-    uint64_t snap_term = raft_encoding::GetFixed64(slice, &off);
-    uint32_t data_len = raft_encoding::GetFixed32(slice, &off);
+    if (!ReadFixed64(buf.data(), buf.size(), off, &snap_index)) return;
+    off += 8;
+    if (!ReadFixed64(buf.data(), buf.size(), off, &snap_term)) return;
+    off += 8;
+    if (!ReadFixed32(buf.data(), buf.size(), off, &data_len)) return;
+    off += 4;
     if (data_len == 0 || off + data_len != buf.size()) return;
 
     // Cross-check against the log that was just loaded. A payload whose baseline
@@ -1436,7 +1457,7 @@ void Raft::LoadSnapshotData() {
 
     {
         std::lock_guard<std::mutex> snap_lock(snapshot_mutex_);
-        snapshot_data_.assign(slice.data() + off, data_len);
+        snapshot_data_.assign(buf, off, data_len);
     }
     last_snapshot_index_ = snap_index;
     last_snapshot_term_ = snap_term;
@@ -1924,57 +1945,18 @@ bool Raft::IsMajority(int count) const {
     return count > total / 2;
 }
 
-bool Raft::AddPeer(uint64_t peer_node_id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (role_ != RaftRole::kLeader) {
-        RAFT_WARN("AddPeer called on non-leader node %lu", opts_.node_id);
-        return false;
-    }
-    // 创建配置变更日志条目
-    RaftLogEntry entry;
-    entry.index = GetLastLogIndex() + 1;
-    entry.term = current_term_;
-    entry.type = RaftEntryType::kConfChange;
-    entry.data = "ADD|" + std::to_string(peer_node_id);
-    log_.push_back(entry);
-    SavePersistentState();
-    RAFT_LOG("AddPeer node %lu added to configuration at index %lu",
-             peer_node_id, entry.index);
-    return true;
-}
-
-bool Raft::RemovePeer(uint64_t peer_node_id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (role_ != RaftRole::kLeader) {
-        RAFT_WARN("RemovePeer called on non-leader node %lu", opts_.node_id);
-        return false;
-    }
-    RaftLogEntry entry;
-    entry.index = GetLastLogIndex() + 1;
-    entry.term = current_term_;
-    entry.type = RaftEntryType::kConfChange;
-    entry.data = "REM|" + std::to_string(peer_node_id);
-    log_.push_back(entry);
-    SavePersistentState();
-    RAFT_LOG("RemovePeer node %lu removed from configuration at index %lu",
-             peer_node_id, entry.index);
-    return true;
-}
-
-void Raft::ApplyConfigChange(uint64_t index, const std::string& command) {
-    // 配置变更命令格式: "ADD|node_id" 或 "REMOVE|node_id"
-    if (command.size() < 5) return;
-    std::string op = command.substr(0, 3);
-    if (command.size() < 5) return;
-    uint64_t node_id = std::stoull(command.substr(4));
-
-    if (op == "ADD") {
-        configuration_.voters.insert(node_id);
-        RAFT_LOG("Applied config change ADD node %lu at index %lu", node_id, index);
-    } else if (op == "REM") {
-        configuration_.voters.erase(node_id);
-        RAFT_LOG("Applied config change REMOVE node %lu at index %lu", node_id, index);
-    }
-}
+// ─── 成员变更 ───
+//
+// AddPeer/RemovePeer/ApplyConfigChange were removed (audit R4). They appended
+// kConfChange entries to the log but never updated `configuration_` or
+// `opts_.peers`, and ApplyCommitted() ignored kConfChange entirely — every
+// majority calculation stayed pinned to the static peer list, so a caller that
+// actually used them would desynchronise cluster membership from the log
+// permanently. Nothing in the tree called them (the CLUSTER commands and
+// server_main.cpp never did), so removing the entry points is strictly
+// safer than keeping a broken API around. Real membership change requires
+// joint consensus (paper §6 / Raft dissertation §4.1) and should be designed
+// as a unit: configuration stored in the log, applied atomically with the
+// command that carries it, and consulted by every majority computation.
 
 } // namespace lightkv

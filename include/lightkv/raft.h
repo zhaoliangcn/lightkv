@@ -43,11 +43,10 @@ struct RaftLogEntry {
 
     // 序列化/反序列化
     std::string Serialize() const;
-    static RaftLogEntry Deserialize(const Slice& data);
     // Bounds-checked decode (audit R2). Returns false when `data` is too short
     // for the header or the declared data_len runs past `src_len` (defaults to
-    // data.size()). Wire and persistence decoders must use this: the unchecked
-    // Deserialize() turns one corrupted length field into an OOB read.
+    // data.size()). The unchecked Deserialize() was removed: it turned one
+    // corrupted length field into an out-of-bounds read.
     static bool TryDeserialize(const std::string& data, RaftLogEntry* out,
                                size_t src_len = std::string::npos);
     // Pointer/length overload for decoding a sub-range of a larger buffer
@@ -388,11 +387,13 @@ private:
     // 压缩日志：删除快照之前的条目（仅在快照成功生成后调用）
     void CompactLog(uint64_t snap_index);
 
-    // ─── 成员变更 (Phase D) ───
-    bool AddPeer(uint64_t peer_node_id);
-    bool RemovePeer(uint64_t peer_node_id);
+    // ─── 成员变更 ───
+    // AddPeer/RemovePeer/ApplyConfigChange 已移除（审计 R4）：它们只往日志里
+    // append kConfChange 条目，却从不更新 configuration_/opts_.peers，且
+    // ApplyCommitted() 完全忽略 kConfChange——多数派计算永远基于静态 peer
+    // 列表，真正调用会让集群成员与日志永久脱节。全树无调用方。真正的成员
+    // 变更需要 joint consensus（论文 §6），应作为整体设计后再接入。
     RaftConfiguration GetConfiguration() const;
-    void ApplyConfigChange(uint64_t index, const std::string& command);
     bool IsMajority(int count) const;
 
     // ─── 快照管理 (Phase C) ───

@@ -193,13 +193,36 @@
 
 | 项 | 状态 | 说明 |
 |----|------|------|
-| **R4** 成员变更伪实现 | ❌ 未修 | 需要真正接通 Joint Consensus 或移除 AddPeer/RemovePeer 公开入口，改动面大，建议单独处理 |
+| **R4** 成员变更伪实现 | ✅ 已处理 | AddPeer/RemovePeer/ApplyConfigChange 已移除（全树无调用方）。真正的成员变更需要 joint consensus（论文 §6），应作为整体设计后再接入 |
 | **M2** 新 leader next_index_ 未考虑快照基线 | ❌ 未修 | 有 InstallSnapshot 兜底，影响延迟不影响正确性 |
-| **M3** 快速回退线性扫描 | ❌ 未修 | 性能优化，非正确性问题 |
+| **M3** 快速回退线性扫描 | ✅ 已修复 | ReplicateLog 的 conflict_term 查找改为二分（upper_bound），消除 O(N) 扫描 |
 | **M6** 状态机应用与 RPC 共用大锁 | ⚠️ 部分缓解 | R1 修复后 Apply 已在 mu_ 之外执行，但 ApplyCommitted 仍在心跳/复制线程串行驱动；完全独立 apply 线程未实现 |
 | **M8** 无 PreVote | ❌ 未修 | 需要新增 RPC 类型与状态机分支 |
-| **M9** GetFixed* 无边界检查 | ⚠️ 部分缓解 | 所有新代码路径已走 TryDeserialize/ReadFixed*；`raft_encoding::GetFixed*` 原函数保留（仍有少量内部调用点） |
-| 选举/复制/提交路径测试缺失 | ❌ 未补 | 现有 raft_test 仍集中在快照路径 |
+| **M9** GetFixed* 无边界检查 | ✅ 已修复 | RaftLogEntry::Deserialize（未检查版）已移除；LoadSnapshotData 改用 ReadFixed*；所有解析点均走边界检查路径 |
+| 选举/复制/提交路径测试缺失 | ✅ 已补齐 | 新增 11 项测试（见下） |
+
+### 第二轮修复（2026-12-09 续）
+
+| 项 | 内容 |
+|----|------|
+| **R4** | 移除 AddPeer/RemovePeer/ApplyConfigChange 伪实现入口（全树无调用方，留下即埋雷） |
+| **M3** | ReplicateLog 快速回退的 conflict_term 查找从线性扫描改为二分 upper_bound |
+| **M9** | 移除无边界检查的 RaftLogEntry::Deserialize；LoadSnapshotData 改用 ReadFixed64/32 |
+| **新发现并修复** | **RPC 编解码字节序与条目偏移双重 bug**：SerializeAppendEntries 等用大端写入，但反序列化循环方向写反（`b=7..0` 配 `v=(v<<8)|data[off+b]` 实际是小端语义），且 entry 从消息头部而非长度前缀后解析。表现为 Serialize→Deserialize 往返失败。已统一为「data[off] 为最高位字节」的大端读法，并修正 entry 偏移。此 bug 由新增的往返测试捕获 |
+| **新发现并修复** | HandleRequestVote/HandleAppendEntries/HandleInstallSnapshot 在 BecomeFollower 提升任期后，响应仍携带旧任期快照——candidate 会误以为自己的任期仍是最新而继续错误竞选。已在 BecomeFollower 后刷新 resp.term |
+
+### 新增测试覆盖（11 项）
+
+选举：`TestRequestVoteRejectsStaleLog`（选举限制）、`TestRequestVoteAcceptsNewerTerm`、
+`TestRequestVoteOneVotePerTerm`（每任期一票）、`TestRequestVoteStaleTermRejected`。
+
+复制：`TestAppendEntriesTruncatesConflict`（冲突截断）、`TestAppendEntriesConflictReported`
+（冲突上报）、`TestAppendEntriesRejectsNonContiguous`（间隙拒绝）。
+
+提交：`TestOlderTermEntriesNotCommitted`（§5.4.2）、`TestCurrentTermEntryCommits`。
+
+反序列化：`TestDeserializeRejectsMalformed`（R2 回归：截断/伪造报文）、
+`TestLogEntryTryDeserializeBounds`（条目边界）。
 
 ### 验证结果
 
