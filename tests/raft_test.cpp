@@ -1569,6 +1569,189 @@ void TestPreVoteDoesNotConsumeVoteBudget() {
 
 // ─── Joint Consensus membership change (third-round coverage) ───────────
 
+// End-to-end: a 3-node cluster adds a 4th voter through ProposeConfChange.
+// This exercises the FULL two-phase path that unit-level tests cannot reach:
+//   1. the leader appends the joint config entry and it commits under the
+//      DUAL-majority rule (old {1,2,3} AND new {1,2,3,4} both need 3 votes —
+//      with only nodes 1-3 alive, the new-majority requirement is satisfiable
+//      because the leader + 2 followers = 3 votes covers both configs);
+//   2. the joint entry is APPLIED (configuration_ flips to joint);
+//   3. only then does the leader append the final config entry, which commits
+//      under the new-majority rule and flips configuration_ to {1,2,3,4}.
+//
+// Node 4 is registered in the RPC table from the start (it is reachable), but
+// it is NOT in the initial peers list — it only becomes a voter through the
+// config change. This is the "promote an external node" path that peer_slot_
+// exists for.
+void TestProposeConfChangeEndToEnd() {
+    const std::string base = lightkv_test_tmp() + "/lightkv_raft_confchange";
+    lightkv_remove_tree(base);
+
+    RoutingRPC rpc;
+    std::map<uint64_t, std::shared_ptr<CountingSnapshotSM>> sms;
+    std::map<uint64_t, std::shared_ptr<Raft>> nodes;
+
+    // Node 1 campaigns (short timeout); 2/3 never do. Node 4 is added to the
+    // cluster by the config change itself, so it starts with a long timeout
+    // and never campaigns during this test. Node 4 is listed in its own peers
+    // as a NON-voter: it must be able to Initialize (the engine requires the
+    // node to know itself) without counting toward the initial majority — it
+    // only becomes a voter through ProposeConfChange.
+    auto make_opts = [](uint64_t node_id) {
+        RaftOptions opts;
+        opts.node_id = node_id;
+        opts.peers.push_back(RaftPeer{1, "127.0.0.1", 16379, true});
+        opts.peers.push_back(RaftPeer{2, "127.0.0.1", 16380, true});
+        opts.peers.push_back(RaftPeer{3, "127.0.0.1", 16381, true});
+        if (node_id == 4) {
+            opts.peers.push_back(RaftPeer{4, "127.0.0.1", 16382, false});  // non-voter
+        }
+        opts.enable_raft = true;
+        if (node_id == 1) {
+            opts.election_timeout_min_ms = 100;
+            opts.election_timeout_max_ms = 100;
+        } else {
+            opts.election_timeout_min_ms = 60000;
+            opts.election_timeout_max_ms = 120000;
+        }
+        opts.heartbeat_interval_ms = 20;
+        return opts;
+    };
+
+    auto spawn = [&](uint64_t id) -> std::shared_ptr<Raft> {
+        auto sm = std::make_shared<CountingSnapshotSM>();
+        sms[id] = sm;
+        auto node = std::make_shared<Raft>(make_opts(id), sm.get(), &rpc);
+        const std::string dir = base + "/node" + std::to_string(id);
+        assert(node->Initialize(dir).ok());
+        nodes[id] = node;
+        rpc.Add(id, node);
+        node->Start();
+        return node;
+    };
+
+    spawn(1);
+    spawn(2);
+    spawn(3);
+    // Node 4: reachable via RPC but not yet a voter. Its Raft instance uses
+    // the same options shape; it will receive AppendEntries once the config
+    // change makes it a voter.
+    spawn(4);
+
+    // Wait for node 1 to lead.
+    std::shared_ptr<Raft> leader;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (nodes[1] && nodes[1]->GetRole() == RaftRole::kLeader) { leader = nodes[1]; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(leader != nullptr);
+
+    // Sanity: the initial configuration is {1,2,3}.
+    {
+        auto cfg = leader->GetConfiguration();
+        assert(cfg.voters.count(1) && cfg.voters.count(2) && cfg.voters.count(3));
+        assert(cfg.voters.size() == 3);
+        assert(!cfg.IsJointConsensus());
+    }
+
+    // Add node 4 as a voter. This is the call under test.
+    //
+    // NOTE: ProposeConfChange returns once the LEADER has committed and applied
+    // the final entry. Followers converge asynchronously (the leader replicates
+    // on its next tick), so every per-node assertion below polls instead of
+    // sampling once — asserting immediately after the call would race the
+    // replication thread by design, not because of a bug.
+    const bool ok = leader->ProposeConfChange({4}, {}, 15000);
+    if (!ok) {
+        std::fprintf(stderr, "  [confchange] ProposeConfChange({4}) failed\n");
+    }
+    assert(ok);
+
+    // The leader's configuration must now be exactly {1,2,3,4}, no longer joint.
+    {
+        auto cfg = leader->GetConfiguration();
+        if (cfg.IsJointConsensus()) {
+            std::fprintf(stderr, "  [confchange] config still joint after change\n");
+        }
+        assert(!cfg.IsJointConsensus());
+        assert(cfg.voters.count(1) && cfg.voters.count(2) &&
+               cfg.voters.count(3) && cfg.voters.count(4));
+        assert(cfg.voters.size() == 4);
+    }
+
+    // Every node must CONVERGE on the new configuration (the log order
+    // guarantees eventual agreement). Poll with a generous deadline: the
+    // replication thread runs every heartbeat_interval_ms (20ms here), and a
+    // follower that was mid-RPC when the change landed needs one more cycle.
+    auto wait_for_config = [&](uint64_t id, int max_ms) {
+        auto deadline2 = std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(max_ms);
+        while (std::chrono::steady_clock::now() < deadline2) {
+            auto cfg = nodes[id]->GetConfiguration();
+            if (!cfg.IsJointConsensus() && cfg.voters.size() == 4 &&
+                cfg.voters.count(4)) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    auto wait_for_config_removed = [&](uint64_t id, int max_ms) {
+        auto deadline2 = std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(max_ms);
+        while (std::chrono::steady_clock::now() < deadline2) {
+            auto cfg = nodes[id]->GetConfiguration();
+            if (!cfg.IsJointConsensus() && cfg.voters.size() == 3 &&
+                !cfg.voters.count(4)) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    for (uint64_t id : {1, 2, 3, 4}) {
+        const bool converged = wait_for_config(id, 10000);
+        if (!converged) {
+            auto cfg = nodes[id]->GetConfiguration();
+            std::fprintf(stderr, "  [confchange] node %llu did not converge "
+                                 "(voters=%zu has4=%d joint=%d)\n",
+                         (unsigned long long)id, cfg.voters.size(),
+                         (int)cfg.voters.count(4), (int)cfg.IsJointConsensus());
+        }
+        assert(converged);
+    }
+
+    // A second change (remove node 4) must also work — proves the in-progress
+    // flag was cleared and the cluster is not stuck. Poll for convergence the
+    // same way as the add: followers converge asynchronously.
+    {
+        const bool ok2 = leader->ProposeConfChange({}, {4}, 15000);
+        if (!ok2) {
+            std::fprintf(stderr, "  [confchange] second change (remove 4) failed\n");
+        }
+        assert(ok2);
+        auto cfg = leader->GetConfiguration();
+        assert(!cfg.IsJointConsensus());
+        assert(cfg.voters.size() == 3);
+        assert(!cfg.voters.count(4));
+        // Node 2 (the one that lagged before) must converge on the removal too.
+        const bool conv2 = wait_for_config_removed(2, 10000);
+        if (!conv2) {
+            auto c2 = nodes[2]->GetConfiguration();
+            std::fprintf(stderr, "  [confchange] node 2 did not converge on "
+                                 "removal (voters=%zu has4=%d)\n",
+                         c2.voters.size(), (int)c2.voters.count(4));
+        }
+        assert(conv2);
+    }
+
+    for (auto& kv : nodes) {
+        if (kv.second) kv.second->Stop();
+    }
+    lightkv_remove_tree(base);
+}
+
 // RaftConfiguration::Serialize/Deserialize must round-trip both single and
 // joint configurations, including empty sets and multi-node sets.
 void TestConfigurationSerializeRoundTrip() {
@@ -1716,6 +1899,7 @@ int main() {
     TestPreVoteDoesNotConsumeVoteBudget();
 
     // Joint Consensus membership change (third-round coverage).
+    TestProposeConfChangeEndToEnd();
     TestConfigurationSerializeRoundTrip();
     TestConfigurationMajorityRules();
     TestConfigurationRejectsMalformedPayload();

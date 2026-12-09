@@ -267,6 +267,22 @@ R4 从「移除伪实现入口」升级为**完整的 Joint Consensus 实现**�
 新增 3 项测试：`TestConfigurationSerializeRoundTrip`、`TestConfigurationMajorityRules`（含 joint 双多数派语义）、`TestConfigurationRejectsMalformedPayload`。
 
 **已知限制**（诚实记录）：
-- `ProposeConfChange` 的端到端多节点提交路径未被测试覆盖——现有测试脚手架（`NullRPC`/`RoutingRPC`）不驱动完整的 leader 复制循环，joint 双多数派提交需要真实多节点环境验证。`cluster_test` 的单节点 SelfRPC 也不触发成员变更。
+- ~~`ProposeConfChange` 的端到端多节点提交路径未被测试覆盖~~ **已补齐**（第五轮）：`TestProposeConfChangeEndToEnd` 用 4 节点真实路由验证完整的两阶段加节点/删节点流程。
 - 槽位回收未实现：频繁成员变更会累积 `next_index_`/`match_index_` 槽位（正确性不受影响，仅内存开销）。
 - 变更进行中的 leader 崩溃/任期切换会让 `conf_change_in_progress_` 悬挂，需后续 leader 通过日志重放自愈（apply 会清除标志，但 propose 侧的重入保护依赖 leader 任期）。
+
+### 第五轮修复（2026-12-09 续）：成员变更端到端验证 + 三个真实缺陷
+
+在补齐 `ProposeConfChange` 端到端测试的过程中，发现并修复了三个**真实的复制/提交缺陷**——它们都是端到端测试才会暴露的问题，单元级测试无法触及：
+
+| # | 缺陷 | 根因 | 修复 |
+|---|------|------|------|
+| 1 | **两阶段提交时序缺陷** | joint 条目和 final 条目一次性追加，`AdvanceCommitIndex` 评估 final 条目时 joint 配置可能尚未 apply，导致 final 条目按**旧配置的多数派规则**提交——绕过 joint 双多数派保护 | `ProposeConfChange` 改为**两阶段串行**：先追加 joint 条目并等待其 commit+apply（`configuration_` 真正进入 joint），再追加 final 条目 |
+| 2 | **新节点槽位缺失** | `ApplyConfigEntry` 把新节点加入 `configuration_`，但 leader 的 `ReplicateLog` 从未为它分配 `next_index_`/`match_index_` 槽位——新 voter 永远收不到日志，永远无法 apply 使它加入的那个配置 | `ReplicateLog` 入口调用 `EnsurePeerSlots()`；复制计划改为**锁内快照**（`ReplicatePlan`），避免并发 apply 变更迭代中的向量 |
+| 3 | **ack 后提交点不刷新** | peer ack 只更新 `match_index_`，`commit_index_` 要等下一个复制 tick 才推进——新增 voter 的首次 ack 无法立即解除提交阻塞 | ack 成功后调用 `AdvanceCommitIndexNoApply()`（只推进 `commit_index_` + notify，状态机应用仍由 apply 线程负责，不重入 M6 耦合） |
+
+重构收益：`AdvanceCommitIndex` 与 `AdvanceCommitIndexNoApply` 共享同一套多数派计数逻辑（消除漂移风险）；`AdvanceCommitIndex` 保留 `ApplyCommitted` 调用以兼容 follower 路径与无 `Start()` 的测试脚手架。
+
+新增端到端测试 `TestProposeConfChangeEndToEnd`：4 节点集群（RoutingRPC 真实路由）→ 加节点 4（验证 joint 双多数派提交、全节点收敛、配置最终为 {1,2,3,4}）→ 删节点 4（验证 in-progress 标志清除、集群可再次变更）。follower 收敛采用轮询等待（异步复制的正确断言方式）。
+
+**验证**：ctest 18/18 通过（raft_test 30 项、cluster_test 94 项、db_test 含 compaction/崩溃恢复）。

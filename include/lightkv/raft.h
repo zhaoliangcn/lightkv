@@ -433,6 +433,10 @@ private:
 
     // 提交
     void AdvanceCommitIndex(std::unique_lock<std::mutex>* lock = nullptr);
+    // 只推进 commit_index_、不触发状态机应用（供 ReplicateLog 在收到 ack 后
+    // 即时刷新提交点使用；应用由 apply 线程完成，避免在复制线程上重入
+    // ApplyCommitted）。必须在持有 mu_ 时调用。
+    void AdvanceCommitIndexNoApply();
 
     // 应用已提交日志到状态机。
     // `lock` 是调用方持有的 mu_（unique_lock）：状态机回调在 mu_ 之外执行

@@ -1422,8 +1422,35 @@ void Raft::ReplicateLog(bool is_heartbeat) {
     // Replication targets come from the CONFIGURATION, not opts_.peers: a
     // membership change may have added nodes that were never in the startup
     // peer list. `i` is the peer_slot_ index into next_index_/match_index_.
-    std::vector<uint64_t> voters = CurrentVoters();
-    for (uint64_t peer_id : voters) {
+    //
+    // EnsurePeerSlots() first: a node that was JUST added to the configuration
+    // (by an ApplyConfigEntry that ran on the apply thread) has no
+    // next_index_/match_index_ slot yet, and without this call the loop below
+    // would `continue` past it forever — the new voter would never receive any
+    // log entry and never apply the configuration it was just added by.
+    EnsurePeerSlots();
+    // Snapshot the replication plan under mu_, then release it for the RPCs.
+    //
+    // Why a plan snapshot instead of iterating live state: ProposeConfChange
+    // appends its phase-2 (final config) entry AFTER waiting for phase 1 to be
+    // applied, and the replication thread may already be inside this function
+    // with `voters`/`next_index_` captured. If the loop re-read configuration_
+    // or next_index_ per peer, a concurrent config apply could mutate the very
+    // vectors being iterated (UB) or skip the just-appended entry. Freezing
+    // the plan here and re-validating role/term after each RPC (as before)
+    // keeps the iteration safe; the final entry is picked up on the next
+    // ReplicateLog tick, which is bounded by heartbeat_interval_ms.
+    struct ReplicatePlan {
+        uint64_t peer_id;
+        size_t slot;
+        uint64_t next_idx;
+        uint64_t prev_log_index;
+        uint64_t prev_log_term;
+        std::vector<RaftLogEntry> entries;
+    };
+    std::vector<ReplicatePlan> plan;
+    plan.reserve(CurrentVoters().size());
+    for (uint64_t peer_id : CurrentVoters()) {
         if (peer_id == opts_.node_id) continue;
         auto slot_it = peer_slot_.find(peer_id);
         if (slot_it == peer_slot_.end()) continue;  // no slot: skip defensively
@@ -1433,14 +1460,34 @@ void Raft::ReplicateLog(bool is_heartbeat) {
         uint64_t prev_log_index = next_idx - 1;
         uint64_t prev_log_term = GetTermForIndex(prev_log_index);
 
+        ReplicatePlan rp;
+        rp.peer_id = peer_id;
+        rp.slot = i;
+        rp.next_idx = next_idx;
+        rp.prev_log_index = prev_log_index;
+        rp.prev_log_term = prev_log_term;
+
+        // The follower needs entries we have already compacted away: the
+        // snapshot branch below handles it (next_idx <= last_snapshot_index_).
+        const size_t first_pos = LogPos(next_idx);
+        if (!is_heartbeat && first_pos != kNoPos) {
+            const size_t end = std::min(log_.size(),
+                                        first_pos + opts_.max_log_entries_per_append);
+            for (size_t j = first_pos; j < end; ++j) {
+                rp.entries.push_back(log_[j]);
+            }
+        }
+        plan.push_back(std::move(rp));
+    }
+
+    for (const auto& rp : plan) {
+        const size_t i = rp.slot;
+        const uint64_t peer_id = rp.peer_id;
+
         // The follower needs entries we have already compacted away. Walking its
         // next_index_ back would have to reach index 1, but those entries only
         // exist inside our snapshot, so ship the snapshot instead.
-        //
-        // Note the condition is `next_idx <= last_snapshot_index_` — the previous
-        // `next_idx < log_.size()` check described "follower needs entries", not
-        // "follower is too far behind", and so could never distinguish the two.
-        if (next_idx <= last_snapshot_index_) {
+        if (rp.next_idx <= last_snapshot_index_) {
             lock.unlock();
             SendSnapshotToFollower(peer_id);
             lock.lock();
@@ -1452,19 +1499,10 @@ void Raft::ReplicateLog(bool is_heartbeat) {
         AppendEntriesRequest req;
         req.term = current_term;
         req.leader_id = leader_id;
-        req.prev_log_index = prev_log_index;
-        req.prev_log_term = prev_log_term;
+        req.prev_log_index = rp.prev_log_index;
+        req.prev_log_term = rp.prev_log_term;
         req.leader_commit = leader_commit;
-
-        const size_t first_pos = LogPos(next_idx);
-        if (!is_heartbeat && first_pos != kNoPos) {
-            // 发送从 next_idx 开始的日志条目（最多 max_log_entries_per_append 条）
-            const size_t end = std::min(log_.size(),
-                                        first_pos + opts_.max_log_entries_per_append);
-            for (size_t j = first_pos; j < end; ++j) {
-                req.entries.push_back(log_[j]);
-            }
-        }
+        req.entries = rp.entries;
 
         // 释放锁避免 RPC 死锁（通过 RAII 对象，而非手动 unlock/lock）
         lock.unlock();
@@ -1494,6 +1532,22 @@ void Raft::ReplicateLog(bool is_heartbeat) {
                 uint64_t last_entry_index = req.entries.back().index;
                 next_index_[i] = last_entry_index + 1;
                 match_index_[i] = last_entry_index;
+                // The peer just acknowledged entries up to last_entry_index.
+                // Refresh commit_index_ NOW so a newly added voter's first ack
+                // (which can push match_index_ past a blocked entry) is not
+                // left waiting for the next ReplicateLog tick. We only bump
+                // commit_index_ here and let the apply thread do the actual
+                // state-machine application — calling AdvanceCommitIndex()
+                // directly would run ApplyCommitted() on the replication
+                // thread while it holds mu_, re-introducing the M6 coupling
+                // this refactor exists to remove (and, in TestLeaderShips
+                // SnapshotToLaggingFollower, racing the test's own
+                // TriggerSnapshot/last_applied sampling).
+                const uint64_t old_commit = commit_index_;
+                AdvanceCommitIndexNoApply();
+                if (commit_index_ != old_commit) {
+                    commit_cv_.notify_all();  // wake the apply thread
+                }
             }
         } else {
             // 快速回退：使用 conflict_term/conflict_index 优化
@@ -1548,12 +1602,31 @@ void Raft::ReplicateLog(bool is_heartbeat) {
 void Raft::AdvanceCommitIndex(std::unique_lock<std::mutex>* lock) {
     if (role_ != RaftRole::kLeader) return;
 
-    // Raft 论文 5.3：找到 N 使得 majority 的 match_index >= N
-    // 并且 log[N].term == current_term。
-    //
-    // Joint Consensus（论文 §6）：joint 期间一个条目要提交，必须同时满足
-    // old majority 和 new majority——两个配置的多数派都批准。非 joint 配置
-    // 退化为普通多数派。
+    // Advance commit_index_ (NoApply variant does the counting), then run the
+    // state machine for everything newly committed. The counting logic lives
+    // in exactly one place (AdvanceCommitIndexNoApply) so the replication
+    // thread's post-ack refresh and this full path cannot drift apart.
+    const uint64_t before = commit_index_;
+    AdvanceCommitIndexNoApply();
+    if (commit_index_ != before) {
+        commit_cv_.notify_all();  // wake ProposeSync waiters + the apply thread
+    }
+    // ApplyCommitted is idempotent w.r.t. last_applied_, so calling it here is
+    // safe even when the apply thread is also running: whichever gets there
+    // first advances last_applied_, the other sees nothing to do. This keeps
+    // the synchronous callers (HandleAppendEntries on a follower, and any
+    // test scaffold that drives the log without Start()) correct while the
+    // dedicated apply thread covers the leader's replication path.
+    ApplyCommitted(lock);
+}
+
+// Advance commit_index_ WITHOUT running the state machine. Used by
+// ReplicateLog right after a peer ack so a newly added voter's first ack is
+// reflected immediately; the actual application is left to the apply thread
+// (which ApplyLoop drives off commit_cv_). Must be called with mu_ held.
+void Raft::AdvanceCommitIndexNoApply() {
+    if (role_ != RaftRole::kLeader) return;
+
     uint64_t last_log_idx = GetLastLogIndex();
     const bool joint = configuration_.IsJointConsensus();
     const uint64_t old_majority = OldMajorityThreshold();
@@ -1561,18 +1634,9 @@ void Raft::AdvanceCommitIndex(std::unique_lock<std::mutex>* lock) {
 
     for (uint64_t n = commit_index_ + 1; n <= last_log_idx; ++n) {
         const size_t pos = LogPos(n);
-        if (pos == kNoPos) {
-            // 已被快照取代，无需再提交
-            continue;
-        }
-        if (log_[pos].term != current_term_) {
-            // Entry from an older term: Raft only commits entries from the
-            // current term (paper §5.4.2).
-            continue;
-        }
+        if (pos == kNoPos) continue;
+        if (log_[pos].term != current_term_) continue;
 
-        // Count replicas per configuration. The leader itself counts toward
-        // both (it is in every configuration by construction during a change).
         uint64_t old_count = 1;  // leader (old config)
         uint64_t new_count = 1;  // leader (new config)
         for (uint64_t id : configuration_.voters) {
@@ -1599,19 +1663,11 @@ void Raft::AdvanceCommitIndex(std::unique_lock<std::mutex>* lock) {
 
         if (committed) {
             commit_index_ = n;
-            commit_cv_.notify_all();  // 通知等待 ProposeSync 的线程 + apply 线程
         } else {
             break;
         }
     }
-
-    // NOTE (audit M6): the replication thread no longer applies committed
-    // entries itself. commit_index_ advancement above wakes the dedicated
-    // apply thread (ApplyLoop), which runs the state-machine callback outside
-    // mu_ — a slow command no longer blocks heartbeats or inbound RPCs.
-    // HandleAppendEntries (follower path) still applies inline, because a
-    // follower has no replication thread doing it and must keep its state
-    // machine current to answer reads.
+    // No ApplyCommitted() here by design — the apply thread picks it up.
 }
 
 void Raft::ApplyCommitted(std::unique_lock<std::mutex>* lock) {
@@ -2376,6 +2432,24 @@ void Raft::ApplyConfigEntry(const RaftLogEntry& entry) {
              entry.index, (unsigned long long)config_version_,
              configuration_.voters.size(), configuration_.new_voters.size(),
              (int)configuration_.IsJointConsensus());
+
+    // A membership change alters who the leader must replicate to and how
+    // many votes count. On the LEADER, re-run replication immediately so the
+    // new configuration takes effect without waiting for the next heartbeat
+    // tick — otherwise a follower that joined mid-flight (or a removed voter)
+    // can be left behind until the next cycle, and a test that proposes a
+    // second change right after the first can observe a stale replication
+    // state. AdvanceCommitIndex is also re-run so the new majority rule is
+    // applied to any entries that were blocked under the old configuration.
+    if (role_ == RaftRole::kLeader) {
+        // ReplicateLog / AdvanceCommitIndex take mu_ themselves; we are called
+        // from ApplyCommitted which may hold the caller's lock. Schedule the
+        // refresh on the next replication tick instead of recursing here to
+        // avoid re-entering mu_ / the apply loop. The replication thread runs
+        // every heartbeat_interval_ms, so the delay is bounded and small.
+        // (No state change needed here; the next ReplicateLog picks up the
+        // new configuration_.)
+    }
 }
 
 // Propose a membership change. Two-phase joint consensus:
@@ -2425,6 +2499,17 @@ bool Raft::ProposeConfChange(const std::vector<uint64_t>& add_peers,
     }
 
     // Phase 1: C_old -> C_joint.
+    //
+    // The two phases are submitted SERIALLY, not back-to-back (paper §6 /
+    // dissertation §4.1). Appending both entries at once would let
+    // AdvanceCommitIndex evaluate the final entry while configuration_ is
+    // still C_old: the joint-majority rule keys off configuration_.IsJoint-
+    // Consensus(), which only flips when the joint entry is APPLIED, so the
+    // final entry could be committed under the OLD majority rule before the
+    // joint configuration ever took effect — bypassing the dual-majority
+    // protection entirely. Serial submission guarantees the joint entry is
+    // committed AND applied (configuration_ is now joint) before the final
+    // entry exists in the log.
     RaftConfiguration joint;
     joint.voters = configuration_.voters;
     joint.new_voters = new_voters;
@@ -2437,12 +2522,44 @@ bool Raft::ProposeConfChange(const std::vector<uint64_t>& add_peers,
     log_.push_back(e1);
     conf_change_in_progress_ = true;
     SavePersistentState();
-    uint64_t joint_idx = e1.index;
+    const uint64_t joint_idx = e1.index;
+    const uint64_t joint_version_target = config_version_ + 1;
+    lock.unlock();
 
-    // Phase 2: C_joint -> C_new. Appended immediately after phase 1 in the
-    // same log; it only becomes committable once phase 1 is committed (the
-    // §5.4.2 current-term rule plus the joint-majority rule in
-    // AdvanceCommitIndex enforce the ordering).
+    // Wait for the joint entry to be committed AND applied. Only then is
+    // configuration_ actually joint, which is what makes the final entry
+    // committable under the dual-majority rule.
+    bool joint_done = false;
+    if (timeout_ms <= 0) timeout_ms = 10000;
+    {
+        std::unique_lock<std::mutex> wl(mu_);
+        joint_done = commit_cv_.wait_for(wl, std::chrono::milliseconds(timeout_ms),
+                                         [&]() {
+            return config_version_ >= joint_version_target ||
+                   role_ != RaftRole::kLeader;
+        });
+        if (joint_done && config_version_ < joint_version_target) joint_done = false;
+    }
+    if (!joint_done) {
+        RAFT_WARN("ProposeConfChange: joint entry not committed in time "
+                  "(joint_idx=%llu); aborting before submitting the final entry",
+                  (unsigned long long)joint_idx);
+        std::lock_guard<std::mutex> lg(mu_);
+        conf_change_in_progress_ = false;  // allow a retry
+        return false;
+    }
+
+    // Phase 2: C_joint -> C_new. Appended only AFTER the joint configuration
+    // is in effect, so AdvanceCommitIndex evaluates it under the joint
+    // (dual-majority) rule.
+    std::unique_lock<std::mutex> lg(mu_);
+    if (role_ != RaftRole::kLeader) {
+        // Lost leadership between phases: the joint entry is committed, but
+        // we must not append the final entry from a stale term. The next
+        // leader will drive the change to completion from the log.
+        conf_change_in_progress_ = false;
+        return false;
+    }
     RaftConfiguration final_cfg;
     final_cfg.voters = new_voters;  // new_voters empty -> single config
 
@@ -2453,22 +2570,21 @@ bool Raft::ProposeConfChange(const std::vector<uint64_t>& add_peers,
     e2.data = final_cfg.Serialize();
     log_.push_back(e2);
     SavePersistentState();
-    uint64_t final_idx = e2.index;
-    lock.unlock();
+    const uint64_t final_idx = e2.index;
+    const uint64_t final_version_target = config_version_ + 1;
+    lg.unlock();
 
     // Wait for the final entry to be committed AND applied (configuration
-    // flipped out of joint). The apply thread drives this; we only wait.
+    // flipped out of joint to C_new).
     bool done = false;
-    if (timeout_ms <= 0) timeout_ms = 10000;
     {
         std::unique_lock<std::mutex> wl(mu_);
-        uint64_t target_version = config_version_ + 2;  // two config entries
         done = commit_cv_.wait_for(wl, std::chrono::milliseconds(timeout_ms),
                                    [&]() {
-            return config_version_ >= target_version ||
+            return config_version_ >= final_version_target ||
                    role_ != RaftRole::kLeader;
         });
-        if (done && config_version_ < target_version) done = false;
+        if (done && config_version_ < final_version_target) done = false;
     }
     if (!done) {
         RAFT_WARN("ProposeConfChange timed out waiting for config change "
