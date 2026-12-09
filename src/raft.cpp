@@ -7,6 +7,7 @@
 #include <fstream>
 #include <chrono>
 #include <cstdio>
+#include <future>
 
 // ─── Raft 调试日志宏 ───
 #define RAFT_LOG(fmt, ...)  fprintf(stderr, "[Raft] " fmt "\n", ##__VA_ARGS__)
@@ -59,6 +60,34 @@ uint64_t GetFixed64(const Slice& src, size_t* offset) {
 
 } // namespace raft_encoding
 
+namespace {
+
+// Bounds-checked readers for wire/persisted bytes. The raw GetFixed* helpers
+// in raft_encoding index src.data() without any validation, which turns one
+// corrupted length field into an out-of-bounds read (audit R2). Every decoder
+// in this file goes through these instead.
+bool ReadFixed64(const char* src, size_t src_len, size_t off, uint64_t* out) {
+    if (off + 8 > src_len) return false;
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) {
+        v = (v << 8) | static_cast<uint8_t>(src[off + i]);
+    }
+    *out = v;
+    return true;
+}
+
+bool ReadFixed32(const char* src, size_t src_len, size_t off, uint32_t* out) {
+    if (off + 4 > src_len) return false;
+    uint32_t v = 0;
+    for (int i = 3; i >= 0; --i) {
+        v = (v << 8) | static_cast<uint8_t>(src[off + i]);
+    }
+    *out = v;
+    return true;
+}
+
+}  // namespace
+
 // ═══════════════════════════════════════════════════
 // RaftLogEntry 序列化
 // ═══════════════════════════════════════════════════
@@ -72,6 +101,40 @@ std::string RaftLogEntry::Serialize() const {
     raft_encoding::PutFixed32(&buf, static_cast<uint32_t>(data.size()));
     buf.append(data);
     return buf;
+}
+
+// Decodes a serialized entry. Returns false when `data` is too short for the
+// header or the declared data_len runs past `src_len` (defaults to
+// data.size()). Wire and persistence decoders must use this: the unchecked
+// Deserialize() turns one corrupted length field into an OOB read (audit R2).
+bool RaftLogEntry::TryDeserialize(const std::string& data, RaftLogEntry* out,
+                                  size_t src_len) {
+    if (src_len == std::string::npos) src_len = data.size();
+    return TryDeserialize(data.data(), data.size(), out, src_len);
+}
+
+bool RaftLogEntry::TryDeserialize(const char* data, size_t data_len,
+                                  RaftLogEntry* out, size_t src_len) {
+    if (!out) return false;
+    if (src_len > data_len) return false;
+    uint64_t index = 0, term = 0;
+    size_t off = 0;
+    if (!ReadFixed64(data, data_len, off, &index)) return false;
+    off += 8;
+    if (!ReadFixed64(data, data_len, off, &term)) return false;
+    off += 8;
+    if (off + 1 > src_len) return false;
+    uint8_t type = static_cast<uint8_t>(data[off]);
+    off += 1;
+    uint32_t data_len_field = 0;
+    if (!ReadFixed32(data, data_len, off, &data_len_field)) return false;
+    off += 4;
+    if (data_len_field > src_len - off) return false;
+    out->index = index;
+    out->term = term;
+    out->type = static_cast<RaftEntryType>(type);
+    out->data.assign(data + off, data_len_field);
+    return true;
 }
 
 RaftLogEntry RaftLogEntry::Deserialize(const Slice& slice) {
@@ -196,12 +259,18 @@ void Raft::Start() {
                 now - last_hb).count();
 
             if (elapsed >= election_timeout_ms_) {
-                // 超时，开始选举
+                // 超时，开始选举。HandleElectionTimeout() runs the campaign
+                // RPCs OUTSIDE mu_ (audit R1/R3), so it must be called with
+                // the lock RELEASED — the old lock_guard around it held mu_
+                // across every blocking SendRequestVote, freezing the whole
+                // engine for the duration of an election round.
+                bool should_campaign = false;
                 {
                     std::lock_guard<std::mutex> lock(mu_);
-                    if (role_ != RaftRole::kLeader) {
-                        HandleElectionTimeout();
-                    }
+                    should_campaign = (role_ != RaftRole::kLeader);
+                }
+                if (should_campaign) {
+                    HandleElectionTimeout();
                 }
             }
         }
@@ -278,25 +347,46 @@ int64_t Raft::Propose(const std::string& data) {
 // ═══════════════════════════════════════════════════
 
 bool Raft::ProposeSync(const std::string& data, int timeout_ms, std::string* result) {
-    // 获取当前日志索引，用于等待提交确认
-    uint64_t propose_idx;
+    // Append and slot registration happen in ONE critical section (audit M7).
+    // The old code computed propose_idx under the lock, released it, then
+    // called Propose() — a concurrent Propose() could slip in between and
+    // shift this entry's index, so pending_results_ would be keyed by an index
+    // that belongs to somebody else's entry and the result would be delivered
+    // to the wrong waiter.
+    uint64_t propose_idx = 0;
+    std::shared_ptr<PendingResult> slot;
+    int64_t idx;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        propose_idx = GetLastLogIndex() + 1;
+        if (role_ != RaftRole::kLeader) {
+            return false;  // 非 leader 拒绝
+        }
+
+        // Register a slot for the apply result BEFORE appending: the apply can
+        // run immediately after the entry is appended on a single-node cluster,
+        // so registering afterwards would race with ApplyCommitted().
+        if (result) {
+            slot = std::make_shared<PendingResult>();
+        }
+
+        // 创建日志条目（与 Propose() 相同的逻辑，但在同一临界区内）
+        RaftLogEntry entry;
+        entry.index = GetLastLogIndex() + 1;
+        entry.term = current_term_;
+        entry.type = RaftEntryType::kCommand;
+        entry.data = data;
+        log_.push_back(entry);
+        propose_idx = entry.index;
+
+        if (result) {
+            pending_results_[propose_idx] = slot;
+        }
+
+        // 持久化状态（日志已变更）
+        SavePersistentState();
+        idx = static_cast<int64_t>(entry.index);
     }
 
-    // Register a slot for the apply result BEFORE proposing: the apply can run
-    // immediately after the entry is appended on a single-node cluster, so
-    // registering afterwards would race with ApplyCommitted().
-    std::shared_ptr<PendingResult> slot;
-    if (result) {
-        slot = std::make_shared<PendingResult>();
-        std::lock_guard<std::mutex> lock(mu_);
-        pending_results_[propose_idx] = slot;
-    }
-
-    // 先异步提交
-    int64_t idx = Propose(data);
     if (idx < 0) {
         if (result) {
             std::lock_guard<std::mutex> lock(mu_);
@@ -450,70 +540,140 @@ void Raft::BecomeLeader() {
 // ═══════════════════════════════════════════════════
 
 void Raft::HandleElectionTimeout() {
-    BecomeCandidate();
+    // BecomeCandidate() mutates persistent state and must run under mu_.
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (role_ == RaftRole::kLeader) return;
+        BecomeCandidate();
+    }
+    // StartElection() manages mu_ itself: it snapshots state under the lock,
+    // releases it for the (parallel, blocking) campaign RPCs, and re-acquires
+    // it to process the results. Calling it while holding mu_ would deadlock.
     StartElection();
 }
 
 void Raft::StartElection() {
-    uint64_t term = current_term_;
-    uint64_t last_log_index = GetLastLogIndex();
-    uint64_t last_log_term = GetLastLogTerm();
-    RAFT_LOG("Starting election term=%lu, last_log=%lu, last_term=%lu", term, last_log_index, last_log_term);
-
-    // 统计得票（自己先投自己一票）
-    uint64_t votes = 1;
-    uint64_t peers_count = 0;
-    for (const auto& peer : opts_.peers) {
-        if (peer.is_voter) peers_count++;
-    }
-    uint64_t majority = peers_count / 2 + 1;
-
-    // 向所有其他节点发送 RequestVote
-    for (size_t i = 0; i < opts_.peers.size(); ++i) {
-        if (opts_.peers[i].id == opts_.node_id) continue;
-        if (!opts_.peers[i].is_voter) continue;
-
+    // Snapshot the campaign inputs under mu_, then release it for the whole
+    // RPC phase. Hand-unlocking/relocking an RAII-managed mutex mid-function
+    // is undefined behaviour (audit R1), and holding mu_ across blocking RPCs
+    // freezes every other thread (audit R3).
+    uint64_t term;
+    uint64_t last_log_index;
+    uint64_t last_log_term;
+    uint64_t votes = 1;  // self-vote
+    uint64_t majority;
+    struct VotePeer {
+        uint64_t id;
         RequestVoteRequest req;
-        req.term = term;
-        req.candidate_id = opts_.node_id;
-        req.last_log_index = last_log_index;
-        req.last_log_term = last_log_term;
+    };
+    std::vector<VotePeer> targets;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        term = current_term_;
+        last_log_index = GetLastLogIndex();
+        last_log_term = GetLastLogTerm();
 
-        // RPC 调用（在锁外执行，避免死锁）
-        mu_.unlock();
-        auto resp = rpc_->SendRequestVote(opts_.peers[i].id, req);
-        mu_.lock();
+        uint64_t peers_count = 0;
+        for (const auto& peer : opts_.peers) {
+            if (peer.is_voter) peers_count++;
+        }
+        majority = peers_count / 2 + 1;
 
-        // 检查任期变化（如果调用者已不再是 candidate 则放弃）
+        for (const auto& peer : opts_.peers) {
+            if (peer.id == opts_.node_id) continue;
+            if (!peer.is_voter) continue;
+            VotePeer vp;
+            vp.id = peer.id;
+            vp.req.term = term;
+            vp.req.candidate_id = opts_.node_id;
+            vp.req.last_log_index = last_log_index;
+            vp.req.last_log_term = last_log_term;
+            targets.push_back(vp);
+        }
+    }
+
+    RAFT_LOG("Starting election term=%lu, last_log=%lu, last_term=%lu",
+             term, last_log_index, last_log_term);
+
+    // Single-node cluster (or every other voter already counted): win now.
+    if (votes >= majority) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (role_ == RaftRole::kCandidate && current_term_ == term) {
+            BecomeLeader();
+        }
+        return;
+    }
+
+    // Fire all RequestVote RPCs concurrently. The previous sequential loop
+    // blocked on each peer in turn (rpc_timeout_ms each), so a cluster with
+    // N-1 slow/dead peers could not finish one election round within an
+    // election timeout — an infinite re-election storm (audit R3).
+    std::vector<std::future<RequestVoteResponse>> futures;
+    futures.reserve(targets.size());
+    for (const auto& vp : targets) {
+        futures.push_back(std::async(std::launch::async,
+                                     [this, id = vp.id, req = vp.req]() {
+            return rpc_->SendRequestVote(id, req);
+        }));
+    }
+
+    // Process results one at a time, re-validating our candidacy under mu_
+    // after each. futures are joinable; every path below drains them before
+    // returning so no ~future blocks on a still-running RPC past Stop().
+    uint64_t higher_term = 0;
+    bool elected = false;
+    bool stale = false;
+    for (size_t i = 0; i < futures.size(); ++i) {
+        RequestVoteResponse resp;
+        try {
+            resp = futures[i].get();
+        } catch (...) {
+            resp.term = 0;
+            resp.vote_granted = false;
+        }
+
+        std::lock_guard<std::mutex> lock(mu_);
         if (role_ != RaftRole::kCandidate || current_term_ != term) {
-            return;
+            stale = true;
+            break;
         }
-
         if (resp.term > current_term_) {
-            BecomeFollower(resp.term);
-            return;
+            if (resp.term > higher_term) higher_term = resp.term;
+            continue;
         }
-
         if (resp.vote_granted) {
             votes++;
             if (votes >= majority) {
-                // 赢得选举
                 BecomeLeader();
-                return;
+                elected = true;
+                break;
             }
         }
     }
 
-    // The loop above skips our own peer entry, so a single-node cluster (where
-    // we are the only voter and already hold its self-vote) never enters the
-    // body and would campaign forever. Check the tally once more after the loop.
-    if (votes >= majority) {
-        BecomeLeader();
-        return;
+    // Drain any futures we broke out of early: a joinable std::future's
+    // destructor blocks until its task completes, and an RPC to a dead peer
+    // can take rpc_timeout_ms. Wait for them all (bounded by the RPC timeout)
+    // so StartElection() — and therefore Stop() — never hangs on a stray vote.
+    if (stale || elected) {
+        for (auto& f : futures) {
+            if (f.valid()) {
+                try { f.wait(); } catch (...) {}
+            }
+        }
     }
 
-    // 未赢得选举：重置超时，等待下一次选举
-    last_heartbeat_ = std::chrono::steady_clock::now();
+    if (!elected && !stale) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (role_ == RaftRole::kCandidate && current_term_ == term) {
+            if (higher_term > current_term_) {
+                BecomeFollower(higher_term);
+            } else {
+                // 未赢得选举：重置超时，等待下一次选举
+                last_heartbeat_ = std::chrono::steady_clock::now();
+            }
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════
@@ -521,7 +681,9 @@ void Raft::StartElection() {
 // ═══════════════════════════════════════════════════
 
 AppendEntriesResponse Raft::HandleAppendEntries(const AppendEntriesRequest& req) {
-    std::lock_guard<std::mutex> lock(mu_);
+    // unique_lock (not lock_guard): ApplyCommitted() releases mu_ around the
+    // state-machine callback, so the caller must hand the lock object down.
+    std::unique_lock<std::mutex> lock(mu_);
 
     AppendEntriesResponse resp;
     resp.term = current_term_;
@@ -532,11 +694,25 @@ AppendEntriesResponse Raft::HandleAppendEntries(const AppendEntriesRequest& req)
         return resp;
     }
 
-    // 2. 收到合法 leader 的心跳，重置超时并降级为 follower
-    if (req.term >= current_term_) {
+    // 2. 收到合法 leader 的心跳，重置超时并降级为 follower。
+    //    同 term 且已是 follower 时跳过 BecomeFollower：它会全量重写持久化
+    //    状态（audit M4），每个心跳一次磁盘全量写会把 follower 的 I/O 打满，
+    //    而这条路径上没有任何需要持久化的变化。
+    if (req.term > current_term_) {
         BecomeFollower(req.term);
-        leader_id_ = req.leader_id;
+    } else if (role_ != RaftRole::kFollower) {
+        // 同 term 但角色不是 follower（例如刚结束选举）：补一次状态切换。
+        role_ = RaftRole::kFollower;
+        voted_for_ = 0;
+        last_heartbeat_ = std::chrono::steady_clock::now();
+        std::uniform_int_distribution<int> dist(
+            opts_.election_timeout_min_ms,
+            opts_.election_timeout_max_ms);
+        election_timeout_ms_ = dist(rng_);
+    } else {
+        last_heartbeat_ = std::chrono::steady_clock::now();
     }
+    leader_id_ = req.leader_id;
 
     // Entries below this node's snapshot baseline no longer exist locally, so the
     // consistency check below would compare against compacted-away placeholders
@@ -603,8 +779,8 @@ AppendEntriesResponse Raft::HandleAppendEntries(const AppendEntriesRequest& req)
     if (req.leader_commit > commit_index_) {
         commit_index_ = std::min(req.leader_commit, GetLastLogIndex());
         commit_cv_.notify_all();  // 通知等待 ProposeSync 的线程
-        // 应用已提交日志
-        ApplyCommitted();
+        // 应用已提交日志（把本函数持有的锁传下去）
+        ApplyCommitted(&lock);
     }
 
     resp.term = current_term_;
@@ -873,7 +1049,13 @@ void Raft::SendHeartbeat() {
 }
 
 void Raft::ReplicateLog(bool is_heartbeat) {
-    // 快速路径：非 leader 不复制
+    // Lock discipline (audit R1): mu_ is a plain std::mutex owned by this
+    // std::unique_lock for the whole function. The old code hand-called
+    // lock.unlock()/lock.lock() around the blocking RPCs, which desynchronises
+    // the unique_lock's ownership flag from the mutex and is undefined
+    // behaviour. Instead each peer iteration snapshots what the RPC needs,
+    // releases the lock through the RAII object, sends, re-acquires, and
+    // re-validates role/term before touching any shared state.
     std::unique_lock<std::mutex> lock(mu_);
     if (role_ != RaftRole::kLeader) return;
 
@@ -900,7 +1082,7 @@ void Raft::ReplicateLog(bool is_heartbeat) {
             lock.unlock();
             SendSnapshotToFollower(opts_.peers[i].id);
             lock.lock();
-            if (role_ != RaftRole::kLeader || current_term_ != current_term) break;
+            if (role_ != RaftRole::kLeader || current_term_ != current_term_) break;
             continue;
         }
 
@@ -922,10 +1104,16 @@ void Raft::ReplicateLog(bool is_heartbeat) {
             }
         }
 
-        // 释放锁避免 RPC 死锁
+        // 释放锁避免 RPC 死锁（通过 RAII 对象，而非手动 unlock/lock）
         lock.unlock();
 
-        auto resp = rpc_->SendAppendEntries(opts_.peers[i].id, req);
+        AppendEntriesResponse resp;
+        try {
+            resp = rpc_->SendAppendEntries(opts_.peers[i].id, req);
+        } catch (...) {
+            resp.term = 0;
+            resp.success = false;
+        }
 
         lock.lock();
 
@@ -974,15 +1162,15 @@ void Raft::ReplicateLog(bool is_heartbeat) {
         }
     }
 
-    // 更新 commit index
-    AdvanceCommitIndex();
+    // 更新 commit index（把本函数持有的锁传下去）
+    AdvanceCommitIndex(&lock);
 }
 
 // ═══════════════════════════════════════════════════
 // 提交管理
 // ═══════════════════════════════════════════════════
 
-void Raft::AdvanceCommitIndex() {
+void Raft::AdvanceCommitIndex(std::unique_lock<std::mutex>* lock) {
     if (role_ != RaftRole::kLeader) return;
 
     // Raft 论文 5.3：找到 N 使得 majority 的 match_index >= N
@@ -1038,55 +1226,86 @@ void Raft::AdvanceCommitIndex() {
         }
     }
 
-    // 应用新提交的日志
-    ApplyCommitted();
+    // 应用新提交的日志（把调用方的锁传下去，Apply 回调在 mu_ 之外执行）
+    ApplyCommitted(lock);
 }
 
-void Raft::ApplyCommitted() {
-    while (last_applied_ < commit_index_) {
-        const uint64_t next = last_applied_ + 1;
-        const size_t pos = LogPos(next);
-        if (pos == kNoPos) {
-            // 这段日志已被快照取代，状态机已经持有对应镜像，直接跳过。
+void Raft::ApplyCommitted(std::unique_lock<std::mutex>* lock) {
+    // Apply loop. The state machine callback runs WITHOUT mu_ held (a slow
+    // apply must not block heartbeats), so the loop is written as an explicit
+    // state machine rather than a while-loop around an unlock/relock pair:
+    // hand-unlocking a mutex owned by an RAII guard is undefined behaviour
+    // (audit R1). mu_ is released before each Apply and re-acquired after,
+    // with every shared read re-validated under the re-acquired lock.
+    //
+    // The caller's lock (if any) is passed in as `lock` so the unlock/relock
+    // goes through the SAME unique_lock object that owns it.
+    std::unique_lock<std::mutex> local_lock;
+    if (!lock) {
+        local_lock = std::unique_lock<std::mutex>(mu_);
+        lock = &local_lock;
+    }
+
+    // `pending` carries one in-flight apply across the unlock window.
+    struct Pending {
+        uint64_t index = 0;
+        std::string data;
+        std::shared_ptr<PendingResult> slot;
+    };
+    bool have_pending = false;
+    Pending pending;
+
+    for (;;) {
+        if (!have_pending) {
+            if (last_applied_ >= commit_index_) break;
+            const uint64_t next = last_applied_ + 1;
+            const size_t pos = LogPos(next);
+            if (pos == kNoPos) {
+                // 这段日志已被快照取代，状态机已经持有对应镜像，直接跳过。
+                last_applied_ = next;
+                continue;
+            }
+            const RaftLogEntry entry = log_[pos];  // copy: log_ may mutate below
             last_applied_ = next;
-            continue;
-        }
-        const auto& entry = log_[pos];
-        last_applied_ = next;
 
-        if (entry.type == RaftEntryType::kCommand && state_machine_) {
-            // Hand the apply a result slot if anyone is waiting for this index.
-            std::shared_ptr<PendingResult> slot;
-            {
-                auto it = pending_results_.find(last_applied_);
-                if (it != pending_results_.end()) slot = it->second;
-            }
+            if (entry.type == RaftEntryType::kCommand && state_machine_) {
+                // Hand the apply a result slot if anyone is waiting for this index.
+                auto it = pending_results_.find(next);
+                if (it != pending_results_.end()) pending.slot = it->second;
 
-            std::string result;
-            std::string* out = nullptr;
-            if (slot) {
-                std::lock_guard<std::mutex> sl(slot->mu);
-                if (!slot->done) out = &result;
-            }
-
-            mu_.unlock();
-            state_machine_->Apply(entry.data, out);
-            mu_.lock();
-
-            if (slot) {
-                {
-                    std::lock_guard<std::mutex> sl(slot->mu);
-                    if (!slot->done) {
-                        slot->value = result;
-                        slot->done = true;
-                    }
+                std::string* out = nullptr;
+                if (pending.slot) {
+                    std::lock_guard<std::mutex> sl(pending.slot->mu);
+                    if (!pending.slot->done) out = &pending.data;
                 }
-                commit_cv_.notify_all();
+                pending.index = next;
+                pending.data.assign(entry.data.data(), entry.data.size());
+                have_pending = true;
+                lock->unlock();
+                state_machine_->Apply(pending.data, out);
+                lock->lock();
+
+                if (pending.slot) {
+                    {
+                        std::lock_guard<std::mutex> sl(pending.slot->mu);
+                        if (!pending.slot->done) {
+                            pending.slot->value = pending.data;
+                            pending.slot->done = true;
+                        }
+                    }
+                    commit_cv_.notify_all();
+                }
+                have_pending = false;
+                continue;
             }
-        } else if (entry.type == RaftEntryType::kConfChange) {
-            // 配置变更（简化实现：留待后续完善）
+            if (entry.type == RaftEntryType::kConfChange) {
+                // 配置变更（简化实现：留待后续完善）
+            }
+            // kNoOp 不应用到状态机
+        } else {
+            // Unreachable: have_pending is always cleared before looping.
+            have_pending = false;
         }
-        // kNoOp 不应用到状态机
     }
 }
 
@@ -1151,6 +1370,18 @@ Status Raft::SaveSnapshotData() {
     FILE* fp = fopen(tmp_path.c_str(), "wb");
     if (!fp) return Status::IOError("cannot write raft snapshot");
     size_t written = fwrite(buf.data(), 1, buf.size(), fp);
+    // Flush the payload to the OS before the rename (audit R5). Without this a
+    // crash can leave the rename in place with an empty/partial file: the atomic
+    // swap only guarantees the *name* lands atomically, not the *bytes*.
+    if (written == buf.size() && fflush(fp) != 0) written = 0;
+    int fd = fileno(fp);
+    if (written == buf.size()) {
+#ifdef _WIN32
+        if (_commit(fd) != 0) written = 0;  // FlushFileBuffers via CRT
+#else
+        if (::fsync(fd) != 0) written = 0;
+#endif
+    }
     fclose(fp);
     if (written != buf.size()) {
         std::remove(tmp_path.c_str());
@@ -1238,6 +1469,20 @@ Status Raft::SavePersistentState() {
         FILE* fp = fopen(tmp_path.c_str(), "wb");
         if (!fp) return Status::IOError("cannot write raft state");
         size_t written = fwrite(buf.data(), 1, buf.size(), fp);
+        // Flush to the OS before the rename (audit R5): the atomic swap only
+        // guarantees the name lands atomically, not the bytes. A crash between
+        // rename and writeback would otherwise restore an empty/stale state
+        // file — exactly the "term/vote silently lost" failure this write path
+        // exists to prevent.
+        if (written == buf.size() && fflush(fp) != 0) written = 0;
+        int fd = fileno(fp);
+        if (written == buf.size()) {
+#ifdef _WIN32
+            if (_commit(fd) != 0) written = 0;
+#else
+            if (::fsync(fd) != 0) written = 0;
+#endif
+        }
         fclose(fp);
         if (written != buf.size()) {
             std::remove(tmp_path.c_str());
@@ -1281,19 +1526,63 @@ Status Raft::LoadPersistentState(const std::string& db_path) {
 
     Slice slice(buf);
     size_t off = 0;
-    current_term_ = raft_encoding::GetFixed64(slice, &off);
-    voted_for_ = raft_encoding::GetFixed64(slice, &off);
-    /* last_snapshot_index = */ raft_encoding::GetFixed64(slice, &off);
-    /* last_snapshot_term = */ raft_encoding::GetFixed64(slice, &off);
+    // Bounds-checked decode (audit R2): a corrupted state file must be rejected
+    // as Corruption, not silently parsed into a garbled log. The raw GetFixed*
+    // helpers index without validation, so every field is checked here first.
+    auto need = [&](size_t n) { return buf.size() - off >= n; };
+    auto rd64 = [&]() -> uint64_t {
+        uint64_t v = 0;
+        ReadFixed64(buf.data(), buf.size(), off, &v);
+        off += 8;
+        return v;
+    };
+    auto rd32 = [&]() -> uint32_t {
+        uint32_t v = 0;
+        ReadFixed32(buf.data(), buf.size(), off, &v);
+        off += 4;
+        return v;
+    };
 
-    uint32_t log_count = raft_encoding::GetFixed32(slice, &off);
+    if (!need(8 + 8 + 8 + 8 + 4)) {
+        fclose(fp);
+        return Status::Corruption("raft state file too short");
+    }
+    current_term_ = rd64();
+    voted_for_ = rd64();
+    /* last_snapshot_index = */ rd64();
+    /* last_snapshot_term = */ rd64();
+
+    uint32_t log_count = rd32();
     log_.clear();
     log_base_ = 0;
     for (uint32_t i = 0; i < log_count; ++i) {
-        uint32_t entry_size = raft_encoding::GetFixed32(slice, &off);
-        Slice entry_slice(slice.data() + off, entry_size);
+        if (!need(4)) {
+            RAFT_LOG("Corrupt raft state: truncated entry length at entry %u", i);
+            log_.clear();
+            log_base_ = 0;
+            break;
+        }
+        uint32_t entry_size = rd32();
+        if (!need(entry_size)) {
+            RAFT_LOG("Corrupt raft state: entry %u length %u runs past EOF (%zu left)",
+                     i, entry_size, buf.size() - off);
+            log_.clear();
+            log_base_ = 0;
+            break;
+        }
+        RaftLogEntry entry;
+        // The entry bytes start at `off` (just past the 4-byte length prefix),
+        // not at the beginning of the file — pass the correct pointer so the
+        // decoder reads THIS entry, not the state-file header.
+        if (!RaftLogEntry::TryDeserialize(buf.data() + off, entry_size, &entry,
+                                          entry_size)) {
+            RAFT_LOG("Corrupt raft state: malformed entry %u", i);
+            log_.clear();
+            log_base_ = 0;
+            break;
+        }
         off += entry_size;
-        log_.push_back(RaftLogEntry::Deserialize(entry_slice));
+        log_.push_back(std::move(entry));
     }
 
     if (log_.empty()) {

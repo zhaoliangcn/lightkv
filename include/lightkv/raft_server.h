@@ -68,15 +68,19 @@ public:
     static bool RecvResponse(int fd, std::string* out, int timeout_ms = 2000);
 
     // ─── RPC 消息序列化/反序列化（公开） ───
+    // Deserialize* return false on malformed input (truncated header, length
+    // field running past the buffer, …). The old unchecked versions turned one
+    // corrupted byte into an out-of-bounds read (audit R2); callers must treat
+    // false as "drop the connection", never as a valid zeroed request.
     static std::string SerializeAppendEntries(const AppendEntriesRequest& req);
-    static AppendEntriesRequest DeserializeAppendEntries(const Slice& data);
+    static bool DeserializeAppendEntries(const Slice& data, AppendEntriesRequest* out);
     static std::string SerializeAppendEntriesResp(const AppendEntriesResponse& resp);
-    static AppendEntriesResponse DeserializeAppendEntriesResp(const Slice& data);
+    static bool DeserializeAppendEntriesResp(const Slice& data, AppendEntriesResponse* out);
 
     static std::string SerializeRequestVote(const RequestVoteRequest& req);
-    static RequestVoteRequest DeserializeRequestVote(const Slice& data);
+    static bool DeserializeRequestVote(const Slice& data, RequestVoteRequest* out);
     static std::string SerializeRequestVoteResp(const RequestVoteResponse& resp);
-    static RequestVoteResponse DeserializeRequestVoteResp(const Slice& data);
+    static bool DeserializeRequestVoteResp(const Slice& data, RequestVoteResponse* out);
 
     // ─── RPC 消息编帧辅助（公开） ───
     static bool SendRpcMessage(int fd, RpcType type, const std::string& body);
@@ -101,14 +105,16 @@ private:
     int ConnectToPeer(uint64_t peer_id);
     void DisconnectAll();
 
-    // Per-RPC receive budget, applied by RecvExact(). Static because
-    // RecvExact/RecvRpcMessage are static helpers.
-    static int recv_timeout_ms_;
+    // Per-RPC receive budget, applied by RecvExact(). Thread-local (audit M5):
+    // the old static was written by RecvRpcMessage(timeout_ms) from any caller
+    // thread, so concurrent RPCs with different timeouts raced on it and each
+    // could silently inherit another caller's budget.
+    static int& RecvTimeoutRef();
 
     // 接收线程：处理入站 RPC
     void AcceptLoop();
 
-    // 处理收到的 RPC 请求
+    // 处理收到的 RPC 请求（在每连接独立线程上运行，audit R6）
     void HandleIncomingRPC(int conn_fd);
 
     std::string host_;
@@ -120,6 +126,12 @@ private:
     int listen_fd_{-1};
     std::atomic<bool> running_{false};
     std::thread accept_thread_;
+    // Per-connection handler threads (audit R6). The old design handled each
+    // accepted connection inline in the accept loop, so one slow or half-open
+    // peer blocked every other inbound RPC — including heartbeats from healthy
+    // peers — and could make the cluster elect a new leader for no reason.
+    std::vector<std::thread> conn_threads_;
+    std::mutex conn_threads_mu_;
     mutable std::mutex mu_;
 };
 

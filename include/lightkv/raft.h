@@ -44,6 +44,16 @@ struct RaftLogEntry {
     // 序列化/反序列化
     std::string Serialize() const;
     static RaftLogEntry Deserialize(const Slice& data);
+    // Bounds-checked decode (audit R2). Returns false when `data` is too short
+    // for the header or the declared data_len runs past `src_len` (defaults to
+    // data.size()). Wire and persistence decoders must use this: the unchecked
+    // Deserialize() turns one corrupted length field into an OOB read.
+    static bool TryDeserialize(const std::string& data, RaftLogEntry* out,
+                               size_t src_len = std::string::npos);
+    // Pointer/length overload for decoding a sub-range of a larger buffer
+    // (wire messages) without copying it first.
+    static bool TryDeserialize(const char* data, size_t data_len,
+                               RaftLogEntry* out, size_t src_len);
 };
 
 // ─── 集群节点 ───
@@ -346,10 +356,13 @@ private:
     void ReplicateLog(bool is_heartbeat);
 
     // 提交
-    void AdvanceCommitIndex();
+    void AdvanceCommitIndex(std::unique_lock<std::mutex>* lock = nullptr);
 
-    // 应用已提交日志到状态机
-    void ApplyCommitted();
+    // 应用已提交日志到状态机。
+    // `lock` 是调用方持有的 mu_（unique_lock）：状态机回调在 mu_ 之外执行
+    // （慢 apply 不能阻塞心跳），函数会在回调前 unlock、回调后 lock。
+    // 传 nullptr 表示调用方未持锁，函数自行加锁。
+    void ApplyCommitted(std::unique_lock<std::mutex>* lock = nullptr);
 
     // 日志管理
     uint64_t GetLastLogIndex() const;

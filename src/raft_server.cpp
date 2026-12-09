@@ -17,7 +17,12 @@
 namespace lightkv {
 
 // Defined here because the recv helpers that honour it are static.
-int RaftServer::recv_timeout_ms_ = 5000;
+// Thread-local (audit M5): concurrent callers with different timeouts used to
+// race on a single static, each silently inheriting another's budget.
+int& RaftServer::RecvTimeoutRef() {
+    static thread_local int timeout_ms = 5000;
+    return timeout_ms;
+}
 
 // ══════════════════════════════════════════════════════════
 // 网络 IO 辅助函数（非类成员，仅内部使用）
@@ -71,7 +76,7 @@ bool RaftServer::RecvExact(int fd, char* buf, size_t len) {
     // The replication thread calls into here once per heartbeat, so that is a
     // permanent wedge of snapshot delivery, not a transient delay.
     const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(recv_timeout_ms_);
+                          std::chrono::milliseconds(RecvTimeoutRef());
     while (len > 0) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) return false;
@@ -151,40 +156,56 @@ std::string RaftServer::SerializeAppendEntries(const AppendEntriesRequest& req) 
     return buf;
 }
 
-AppendEntriesRequest RaftServer::DeserializeAppendEntries(const Slice& data) {
-    AppendEntriesRequest req;
+bool RaftServer::DeserializeAppendEntries(const Slice& data, AppendEntriesRequest* out) {
+    if (!out) return false;
+    // Bounds-checked decode (audit R2): every length field is validated against
+    // the remaining buffer before it is consumed. A truncated or hostile message
+    // must fail here, not walk off the end of the buffer.
+    out->entries.clear();
     size_t off = 0;
+    auto need = [&](size_t n) { return data.size() - off >= n; };
 
-    auto get64 = [&]() -> uint64_t {
-        uint64_t v = 0;
-        for (int i = 0; i < 8; ++i) {
-            v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
+    uint64_t v64[5];
+    if (!need(40)) return false;
+    for (int i = 0; i < 5; ++i) {
+        v64[i] = 0;
+        for (int b = 7; b >= 0; --b) {
+            v64[i] = (v64[i] << 8) | static_cast<uint8_t>(data.data()[off + b]);
         }
-        return v;
-    };
-    auto get32 = [&]() -> uint32_t {
-        uint32_t v = 0;
-        for (int i = 0; i < 4; ++i) {
-            v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
-        }
-        return v;
-    };
-
-    req.term = get64();
-    req.leader_id = get64();
-    req.prev_log_index = get64();
-    req.prev_log_term = get64();
-    req.leader_commit = get64();
-
-    uint32_t entry_count = get32();
-    for (uint32_t i = 0; i < entry_count; ++i) {
-        uint32_t entry_len = get32();
-        Slice entry_slice(data.data() + off, entry_len);
-        req.entries.push_back(RaftLogEntry::Deserialize(entry_slice));
-        off += entry_len;
+        off += 8;
     }
+    out->term = v64[0];
+    out->leader_id = v64[1];
+    out->prev_log_index = v64[2];
+    out->prev_log_term = v64[3];
+    out->leader_commit = v64[4];
 
-    return req;
+    if (!need(4)) return false;
+    uint32_t entry_count = 0;
+    for (int b = 3; b >= 0; --b) {
+        entry_count = (entry_count << 8) | static_cast<uint8_t>(data.data()[off + b]);
+    }
+    off += 4;
+
+    // A legitimate AppendEntries carries at most max_log_entries_per_append
+    // entries; refuse absurd counts instead of looping over a forged one.
+    if (entry_count > 65536) return false;
+    out->entries.reserve(std::min<size_t>(entry_count, 1024));
+
+    for (uint32_t i = 0; i < entry_count; ++i) {
+        if (!need(4)) return false;
+        uint32_t entry_len = 0;
+        for (int b = 3; b >= 0; --b) {
+            entry_len = (entry_len << 8) | static_cast<uint8_t>(data.data()[off + b]);
+        }
+        off += 4;
+        if (!need(entry_len)) return false;
+        RaftLogEntry entry;
+        if (!RaftLogEntry::TryDeserialize(data.data(), data.size(), &entry, entry_len))
+            return false;
+        out->entries.push_back(std::move(entry));
+    }
+    return true;
 }
 
 std::string RaftServer::SerializeAppendEntriesResp(const AppendEntriesResponse& resp) {
@@ -199,19 +220,22 @@ std::string RaftServer::SerializeAppendEntriesResp(const AppendEntriesResponse& 
     return buf;
 }
 
-AppendEntriesResponse RaftServer::DeserializeAppendEntriesResp(const Slice& data) {
-    AppendEntriesResponse resp;
+bool RaftServer::DeserializeAppendEntriesResp(const Slice& data, AppendEntriesResponse* out) {
+    if (!out) return false;
+    // Bounds-checked (audit R2): term(8) + success(1) + conflict_term(8) +
+    // conflict_index(8) = 25 bytes minimum.
+    if (data.size() < 25) return false;
     size_t off = 0;
     auto get64 = [&]() -> uint64_t {
         uint64_t v = 0;
         for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
         return v;
     };
-    resp.term = get64();
-    resp.success = (data.data()[off++] != 0);
-    resp.conflict_term = get64();
-    resp.conflict_index = get64();
-    return resp;
+    out->term = get64();
+    out->success = (data.data()[off++] != 0);
+    out->conflict_term = get64();
+    out->conflict_index = get64();
+    return true;
 }
 
 std::string RaftServer::SerializeRequestVote(const RequestVoteRequest& req) {
@@ -226,19 +250,21 @@ std::string RaftServer::SerializeRequestVote(const RequestVoteRequest& req) {
     return buf;
 }
 
-RequestVoteRequest RaftServer::DeserializeRequestVote(const Slice& data) {
-    RequestVoteRequest req;
+bool RaftServer::DeserializeRequestVote(const Slice& data, RequestVoteRequest* out) {
+    if (!out) return false;
+    // Bounds-checked (audit R2): 4 × u64 = 32 bytes minimum.
+    if (data.size() < 32) return false;
     size_t off = 0;
     auto get64 = [&]() -> uint64_t {
         uint64_t v = 0;
         for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
         return v;
     };
-    req.term = get64();
-    req.candidate_id = get64();
-    req.last_log_index = get64();
-    req.last_log_term = get64();
-    return req;
+    out->term = get64();
+    out->candidate_id = get64();
+    out->last_log_index = get64();
+    out->last_log_term = get64();
+    return true;
 }
 
 std::string RaftServer::SerializeRequestVoteResp(const RequestVoteResponse& resp) {
@@ -251,17 +277,16 @@ std::string RaftServer::SerializeRequestVoteResp(const RequestVoteResponse& resp
     return buf;
 }
 
-RequestVoteResponse RaftServer::DeserializeRequestVoteResp(const Slice& data) {
-    RequestVoteResponse resp;
+bool RaftServer::DeserializeRequestVoteResp(const Slice& data, RequestVoteResponse* out) {
+    if (!out) return false;
+    // Bounds-checked (audit R2): term(8) + vote_granted(1) = 9 bytes minimum.
+    if (data.size() < 9) return false;
     size_t off = 0;
-    auto get64 = [&]() -> uint64_t {
-        uint64_t v = 0;
-        for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
-        return v;
-    };
-    resp.term = get64();
-    resp.vote_granted = (data.data()[off] != 0);
-    return resp;
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | static_cast<uint8_t>(data.data()[off++]);
+    out->term = v;
+    out->vote_granted = (data.data()[off] != 0);
+    return true;
 }
 
 // ══════════════════════════════════════════════════════════
@@ -281,7 +306,7 @@ bool RaftServer::SendRpcMessage(int fd, RpcType type, const std::string& body) {
 }
 
 bool RaftServer::RecvRpcMessage(int fd, RpcType& out_type, std::string& out_body, int timeout_ms) {
-    if (timeout_ms > 0) recv_timeout_ms_ = timeout_ms;
+    if (timeout_ms > 0) RecvTimeoutRef() = timeout_ms;
 
     // 先读 header
     char header_buf[5];
@@ -467,9 +492,27 @@ void RaftServer::Start() {
                 }
                 break;
             }
-            // 在每个连接上处理 RPC（简化：同步处理，一个连接一个请求）
-            HandleIncomingRPC(conn_fd);
-            socket_close(conn_fd);
+            // 每个连接一个独立处理线程（audit R6）。旧设计在 accept 循环内
+            // 同步处理：一个慢速或半开连接会阻塞所有其他入站 RPC（包括健康
+            // peer 的心跳），间接导致集群误判 leader 失活。
+            std::thread worker([this, conn_fd]() {
+                HandleIncomingRPC(conn_fd);
+                socket_close(conn_fd);
+            });
+            {
+                std::lock_guard<std::mutex> guard(conn_threads_mu_);
+                // Reap finished workers while we're here: the vector would
+                // otherwise grow without bound on a busy port.
+                for (auto it = conn_threads_.begin(); it != conn_threads_.end();) {
+                    if (it->joinable()) {
+                        it->join();
+                        it = conn_threads_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                conn_threads_.push_back(std::move(worker));
+            }
         }
     });
 }
@@ -490,6 +533,16 @@ void RaftServer::Stop() {
 
     if (accept_thread_.joinable()) {
         accept_thread_.join();
+    }
+
+    // Join per-connection handler threads (audit R6). Each is bounded by the
+    // recv timeout, so this cannot hang indefinitely.
+    {
+        std::lock_guard<std::mutex> guard(conn_threads_mu_);
+        for (auto& t : conn_threads_) {
+            if (t.joinable()) t.join();
+        }
+        conn_threads_.clear();
     }
 
     DisconnectAll();
@@ -585,7 +638,10 @@ AppendEntriesResponse RaftServer::SendAppendEntries(uint64_t peer_id, const Appe
 
     if (resp_type == RpcType::kAppendEntriesResp) {
         Slice slice(resp_body);
-        resp = DeserializeAppendEntriesResp(slice);
+        AppendEntriesResponse parsed;
+        if (DeserializeAppendEntriesResp(slice, &parsed)) {
+            resp = parsed;
+        }
     }
 
     return resp;
@@ -619,7 +675,10 @@ RequestVoteResponse RaftServer::SendRequestVote(uint64_t peer_id, const RequestV
 
     if (resp_type == RpcType::kRequestVoteResp) {
         Slice slice(resp_body);
-        resp = DeserializeRequestVoteResp(slice);
+        RequestVoteResponse parsed;
+        if (DeserializeRequestVoteResp(slice, &parsed)) {
+            resp = parsed;
+        }
     }
 
     return resp;
@@ -697,7 +756,7 @@ InstallSnapshotChunkResponse RaftServer::SendInstallSnapshotChunk(
     std::string resp_body;
     // A bounded wait matters more here than anywhere else: this runs once per
     // chunk on the leader's replication thread.
-    if (!RecvRpcMessage(fd, resp_type, resp_body, recv_timeout_ms_)) return resp;
+    if (!RecvRpcMessage(fd, resp_type, resp_body, RecvTimeoutRef())) return resp;
     if (resp_type != RpcType::kInstallSnapshotChunk) return resp;
 
     resp = DeserializeSnapshotChunkResp(resp_body);
@@ -751,7 +810,18 @@ void RaftServer::HandleIncomingRPC(int conn_fd) {
     switch (type) {
     case RpcType::kAppendEntries: {
         Slice slice(body);
-        auto req = DeserializeAppendEntries(slice);
+        AppendEntriesRequest req;
+        // Malformed input must be dropped, not parsed (audit R2): the old
+        // unchecked decoder walked off the end of `body` on a truncated or
+        // forged message. Reply with a rejection so the peer sees a loud error.
+        if (!DeserializeAppendEntries(slice, &req)) {
+            AppendEntriesResponse resp;
+            resp.term = 0;
+            resp.success = false;
+            SendRpcMessage(conn_fd, RpcType::kAppendEntriesResp,
+                           SerializeAppendEntriesResp(resp));
+            break;
+        }
         auto resp = raft_->HandleAppendEntries(req);
         std::string resp_body = SerializeAppendEntriesResp(resp);
         SendRpcMessage(conn_fd, RpcType::kAppendEntriesResp, resp_body);
@@ -759,14 +829,34 @@ void RaftServer::HandleIncomingRPC(int conn_fd) {
     }
     case RpcType::kRequestVote: {
         Slice slice(body);
-        auto req = DeserializeRequestVote(slice);
+        RequestVoteRequest req;
+        if (!DeserializeRequestVote(slice, &req)) {
+            RequestVoteResponse resp;
+            resp.term = 0;
+            resp.vote_granted = false;
+            SendRpcMessage(conn_fd, RpcType::kRequestVoteResp,
+                           SerializeRequestVoteResp(resp));
+            break;
+        }
         auto resp = raft_->HandleRequestVote(req);
         std::string resp_body = SerializeRequestVoteResp(resp);
         SendRpcMessage(conn_fd, RpcType::kRequestVoteResp, resp_body);
         break;
     }
     case RpcType::kInstallSnapshot: {
-        // 反序列化 InstallSnapshot 请求
+        // 反序列化 InstallSnapshot 请求（边界检查，audit R2）：
+        // term(8)+leader_id(8)+last_included_index(8)+last_included_term(8)
+        // +done(1)+data_len(4) = 37 字节头部，之后是 data_len 字节负载。
+        InstallSnapshotResponse resp;
+        resp.term = 0;
+        resp.success = false;
+        if (body.size() < 37) {
+            std::string resp_body;
+            raft_encoding::PutFixed64(&resp_body, resp.term);
+            resp_body.push_back(resp.success ? 1 : 0);
+            SendRpcMessage(conn_fd, RpcType::kInstallSnapshotResp, resp_body);
+            break;
+        }
         size_t off = 0;
         auto get64 = [&]() -> uint64_t {
             uint64_t v = 0;
@@ -785,15 +875,18 @@ void RaftServer::HandleIncomingRPC(int conn_fd) {
         req.last_included_term = get64();
         req.done = (body[off++] != 0);
         uint32_t data_len = get32();
-        if (off + data_len <= body.size()) {
-            req.data = body.substr(off, data_len);
+        // data_len 必须恰好覆盖剩余字节：多退少补都视为畸形。
+        if (off + data_len != body.size()) {
+            std::string resp_body;
+            raft_encoding::PutFixed64(&resp_body, resp.term);
+            resp_body.push_back(resp.success ? 1 : 0);
+            SendRpcMessage(conn_fd, RpcType::kInstallSnapshotResp, resp_body);
+            break;
         }
-        auto resp = raft_->HandleInstallSnapshot(req);
+        req.data = body.substr(off, data_len);
+        resp = raft_->HandleInstallSnapshot(req);
         std::string resp_body;
-        auto put64 = [&](uint64_t v) {
-            for (int i = 7; i >= 0; --i) resp_body.push_back(static_cast<char>((v >> (i * 8)) & 0xff));
-        };
-        put64(resp.term);
+        raft_encoding::PutFixed64(&resp_body, resp.term);
         resp_body.push_back(resp.success ? 1 : 0);
         SendRpcMessage(conn_fd, RpcType::kInstallSnapshotResp, resp_body);
         break;
