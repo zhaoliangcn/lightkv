@@ -193,7 +193,7 @@
 
 | 项 | 状态 | 说明 |
 |----|------|------|
-| **R4** 成员变更伪实现 | ✅ 已处理 | AddPeer/RemovePeer/ApplyConfigChange 已移除（全树无调用方）。真正的成员变更需要 joint consensus（论文 §6），应作为整体设计后再接入 |
+| **R4** 成员变更伪实现 | ✅ 完整实现 | 已实现 Joint Consensus（论文 §6）：`ProposeConfChange` 两阶段变更、`configuration_` 作为多数派唯一真相源、`ApplyConfigEntry` apply 时原子切换、`CLUSTER CONFIG` 命令接入。详见「第四轮修复」 |
 | **M2** 新 leader next_index_ 未考虑快照基线 | ✅ 已修复 | BecomeLeader 的 serve_from 改为「有快照基线时 = 基线+1，否则 = 最后日志+1」，避免对已持有基线的 follower 强制走 InstallSnapshot 往返 |
 | **M3** 快速回退线性扫描 | ✅ 已修复 | ReplicateLog 的 conflict_term 查找改为二分（upper_bound），消除 O(N) 扫描 |
 | **M6** 状态机应用与 RPC 共用大锁 | ✅ 已修复 | 新增独立 apply 线程（ApplyLoop）：ReplicateLog/HandleAppendEntries 只推进 commit_index_ 并 notify，apply 线程被 commit_cv_ 唤醒后在 mu_ 之外执行状态机回调。慢速命令不再阻塞心跳与入站 RPC。follower 路径（HandleAppendEntries）在 apply 线程未运行时（测试脚手架）仍内联 apply 以保持确定性 |
@@ -248,3 +248,25 @@ M2/M8（第三轮）：`TestNewLeaderSeedsNextIndexFromSnapshotBaseline`、
 修复过程中处理的两处并发问题：
 - `Stop()` 必须先置 `apply_running_ = false` 再 notify，否则 apply 线程可能永久等待（首轮挂起 10 分钟的根因之一）。
 - `HandleAppendEntries` 内联 apply 与 apply 线程在 `last_applied_` 上竞争：改为「apply 线程未运行时才内联」，避免双路径竞态与回调窗口死锁。
+
+### 第四轮修复（2026-12-09 续）：R4 完整实现 — Joint Consensus 成员变更
+
+R4 从「移除伪实现入口」升级为**完整的 Joint Consensus 实现**（论文 §6 / Raft dissertation §4.1）：
+
+| 组件 | 内容 |
+|------|------|
+| `configuration_` 真相源化 | 选举（`StartElection`/`RunPreVote`）、提交（`AdvanceCommitIndex`）、复制目标（`ReplicateLog`/`BecomeLeader`）全部改由 `configuration_` 派生（`CurrentVoters()` / `*MajorityThreshold()`），不再读静态 `opts_.peers` |
+| `ProposeConfChange(add, remove)` | leader 上发起两阶段变更：阶段 1 `C_old→C_joint`（提交需 old **AND** new 双多数派），阶段 2 `C_joint→C_new`（需 new 多数派）。两阶段作为 `kConfChange` 日志条目复制 |
+| `ApplyConfigEntry` | apply 时解析负载、原子切换 `configuration_`、递增 `config_version_`、唤醒 `WaitForConfiguration`。日志顺序保证所有节点以相同顺序达到相同配置 |
+| `AdvanceCommitIndex` joint 判定 | joint 期间要求 old majority **且** new majority 同时批准（`IsJointMajority`），杜绝 split brain |
+| `RaftConfiguration::Serialize/Deserialize` | `kConfChange` 负载编解码（`JOINT|old|new` / `SIMPLE|voters`），带完整边界校验 |
+| `peer_slot_` 槽位表 | 支持配置变更引入 `opts_.peers` 之外的新节点（如 learner 晋升） |
+| 并发保护 | `conf_change_in_progress_` 保证同一时刻至多一个变更（论文 §6 要求） |
+| `CLUSTER CONFIG` 命令 | `CLUSTER CONFIG`（查看）/ `ADD <id>...` / `REMOVE <id>...`，接入 server.cpp 的 CLUSTER 命令表 |
+
+新增 3 项测试：`TestConfigurationSerializeRoundTrip`、`TestConfigurationMajorityRules`（含 joint 双多数派语义）、`TestConfigurationRejectsMalformedPayload`。
+
+**已知限制**（诚实记录）：
+- `ProposeConfChange` 的端到端多节点提交路径未被测试覆盖——现有测试脚手架（`NullRPC`/`RoutingRPC`）不驱动完整的 leader 复制循环，joint 双多数派提交需要真实多节点环境验证。`cluster_test` 的单节点 SelfRPC 也不触发成员变更。
+- 槽位回收未实现：频繁成员变更会累积 `next_index_`/`match_index_` 槽位（正确性不受影响，仅内存开销）。
+- 变更进行中的 leader 崩溃/任期切换会让 `conf_change_in_progress_` 悬挂，需后续 leader 通过日志重放自愈（apply 会清除标志，但 propose 侧的重入保护依赖 leader 任期）。
