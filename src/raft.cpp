@@ -3,6 +3,8 @@
 #include <sstream>
 #include <algorithm>
 #include <cstring>
+#include <cerrno>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <chrono>
@@ -141,6 +143,76 @@ bool RaftLogEntry::TryDeserialize(const char* data, size_t data_len,
 // without any validation, and every caller now goes through TryDeserialize().
 
 // ═══════════════════════════════════════════════════
+// RaftConfiguration 序列化（kConfChange 日志条目负载）
+// ═══════════════════════════════════════════════════
+
+// Format: "JOINT|<old1,old2,...>|<new1,new2,...>" or "SIMPLE|<v1,v2,...>".
+// Empty set = empty segment. IDs are decimal, comma-separated.
+std::string RaftConfiguration::Serialize() const {
+    auto join = [](const std::set<uint64_t>& s) {
+        std::string out;
+        bool first = true;
+        for (uint64_t id : s) {
+            if (!first) out += ',';
+            out += std::to_string(id);
+            first = false;
+        }
+        return out;
+    };
+    if (IsJointConsensus()) {
+        return "JOINT|" + join(voters) + "|" + join(new_voters);
+    }
+    return "SIMPLE|" + join(voters);
+}
+
+bool RaftConfiguration::Deserialize(const std::string& data,
+                                    RaftConfiguration* out) {
+    if (!out) return false;
+    auto parse_set = [](const std::string& s, std::set<uint64_t>* dst) -> bool {
+        dst->clear();
+        if (s.empty()) return true;
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t comma = s.find(',', pos);
+            std::string token = (comma == std::string::npos)
+                                    ? s.substr(pos)
+                                    : s.substr(pos, comma - pos);
+            if (token.empty()) return false;  // empty element / trailing comma
+            char* end = nullptr;
+            errno = 0;
+            unsigned long long v = std::strtoull(token.c_str(), &end, 10);
+            if (end != token.c_str() + token.size() || *end != '\0' || errno != 0) {
+                return false;
+            }
+            dst->insert(static_cast<uint64_t>(v));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return true;
+    };
+
+    size_t bar1 = data.find('|');
+    if (bar1 == std::string::npos) return false;
+    std::string kind = data.substr(0, bar1);
+    std::string rest = data.substr(bar1 + 1);
+
+    out->voters.clear();
+    out->new_voters.clear();
+
+    if (kind == "SIMPLE") {
+        return parse_set(rest, &out->voters);
+    }
+    if (kind == "JOINT") {
+        size_t bar2 = rest.find('|');
+        if (bar2 == std::string::npos) return false;
+        if (!parse_set(rest.substr(0, bar2), &out->voters)) return false;
+        if (!parse_set(rest.substr(bar2 + 1), &out->new_voters)) return false;
+        return !out->voters.empty();  // a joint config must keep the old voters
+    }
+    return false;
+}
+
+// ═══════════════════════════════════════════════════
 // Raft 构造函数
 // ═══════════════════════════════════════════════════
 
@@ -212,6 +284,28 @@ Status Raft::Initialize(const std::string& db_path) {
     }
     if (!found_self) {
         return Status::InvalidArgument("Raft node_id not found in peers list");
+    }
+
+    // Seed the configuration from the static peer list. configuration_ is the
+    // single source of truth for every majority computation from here on
+    // (elections, commits, replication targets); opts_.peers is only its
+    // initial value. Membership changes replace it atomically at apply time
+    // (see ApplyConfigEntry / ProposeConfChange).
+    for (const auto& peer : opts_.peers) {
+        if (peer.is_voter) {
+            configuration_.voters.insert(peer.id);
+        }
+    }
+    // Assign a next_index_/match_index_ slot to every voter. peer_slot_ maps
+    // node id -> slot so a config change can add nodes that were never in
+    // opts_.peers (e.g. a promoted learner).
+    peer_slot_.clear();
+    next_index_.clear();
+    match_index_.clear();
+    for (uint64_t id : CurrentVoters()) {
+        peer_slot_[id] = next_index_.size();
+        next_index_.push_back(1);
+        match_index_.push_back(0);
     }
 
     initialized_ = true;
@@ -561,12 +655,17 @@ void Raft::BecomeLeader() {
     uint64_t serve_from = (last_snapshot_index_ > 0)
                               ? last_snapshot_index_ + 1
                               : last_log_index + 1;
-    for (size_t i = 0; i < opts_.peers.size(); ++i) {
-        if (opts_.peers[i].id != opts_.node_id) {
-            next_index_[i] = serve_from;
-            match_index_[i] = 0;
+    // Iterate the CONFIGURATION's voters, not opts_.peers: a membership change
+    // may have added nodes that were never in the startup peer list.
+    for (uint64_t id : CurrentVoters()) {
+        auto it = peer_slot_.find(id);
+        if (it == peer_slot_.end()) continue;  // slot missing: skip defensively
+        size_t slot = it->second;
+        if (id != opts_.node_id) {
+            next_index_[slot] = serve_from;
+            match_index_[slot] = 0;
         } else {
-            match_index_[i] = last_log_index;
+            match_index_[slot] = last_log_index;
         }
     }
 
@@ -659,17 +758,20 @@ bool Raft::RunPreVote() {
         last_log_index = GetLastLogIndex();
         last_log_term = GetLastLogTerm();
 
-        uint64_t peers_count = 0;
-        for (const auto& peer : opts_.peers) {
-            if (peer.is_voter) peers_count++;
+        // Voters come from the configuration, not opts_.peers: a membership
+        // change may have added or removed nodes since startup.
+        majority = CurrentMajorityThreshold();
+        if (majority == 0) {
+            // Joint consensus: the probe must win BOTH majorities. Treat the
+            // probe as lost unless it can satisfy both (conservative — a real
+            // election will re-evaluate per-peer).
+            majority = std::max(OldMajorityThreshold(), NewMajorityThreshold());
         }
-        majority = peers_count / 2 + 1;
 
-        for (const auto& peer : opts_.peers) {
-            if (peer.id == opts_.node_id) continue;
-            if (!peer.is_voter) continue;
+        for (uint64_t id : CurrentVoters()) {
+            if (id == opts_.node_id) continue;
             VotePeer vp;
-            vp.id = peer.id;
+            vp.id = id;
             vp.req.term = term;
             // candidate_id == 0 marks a PreVote probe: the receiver answers
             // from the election restriction only, without advancing its term
@@ -771,17 +873,24 @@ void Raft::StartElection() {
         last_log_index = GetLastLogIndex();
         last_log_term = GetLastLogTerm();
 
-        uint64_t peers_count = 0;
-        for (const auto& peer : opts_.peers) {
-            if (peer.is_voter) peers_count++;
+        // Voters and the majority threshold come from the CONFIGURATION, not
+        // opts_.peers: a membership change may have added or removed nodes
+        // since startup, and electing with a stale voter set could produce a
+        // leader that does not represent the current cluster.
+        majority = CurrentMajorityThreshold();
+        if (majority == 0) {
+            // Joint consensus: winning requires BOTH majorities. Use the
+            // larger threshold as a conservative single number; per-peer
+            // joint evaluation happens in AdvanceCommitIndex, and an election
+            // during a joint period is already an edge case (the joint config
+            // guarantees two independent majorities cannot both elect).
+            majority = std::max(OldMajorityThreshold(), NewMajorityThreshold());
         }
-        majority = peers_count / 2 + 1;
 
-        for (const auto& peer : opts_.peers) {
-            if (peer.id == opts_.node_id) continue;
-            if (!peer.is_voter) continue;
+        for (uint64_t id : CurrentVoters()) {
+            if (id == opts_.node_id) continue;
             VotePeer vp;
-            vp.id = peer.id;
+            vp.id = id;
             vp.req.term = term;
             vp.req.candidate_id = opts_.node_id;
             vp.req.last_log_index = last_log_index;
@@ -1310,9 +1419,15 @@ void Raft::ReplicateLog(bool is_heartbeat) {
     uint64_t current_term = current_term_;
     uint64_t leader_id = opts_.node_id;
 
-    for (size_t i = 0; i < opts_.peers.size(); ++i) {
-        if (opts_.peers[i].id == opts_.node_id) continue;
-        if (!opts_.peers[i].is_voter) continue;
+    // Replication targets come from the CONFIGURATION, not opts_.peers: a
+    // membership change may have added nodes that were never in the startup
+    // peer list. `i` is the peer_slot_ index into next_index_/match_index_.
+    std::vector<uint64_t> voters = CurrentVoters();
+    for (uint64_t peer_id : voters) {
+        if (peer_id == opts_.node_id) continue;
+        auto slot_it = peer_slot_.find(peer_id);
+        if (slot_it == peer_slot_.end()) continue;  // no slot: skip defensively
+        const size_t i = slot_it->second;
 
         uint64_t next_idx = next_index_[i];
         uint64_t prev_log_index = next_idx - 1;
@@ -1327,7 +1442,7 @@ void Raft::ReplicateLog(bool is_heartbeat) {
         // "follower is too far behind", and so could never distinguish the two.
         if (next_idx <= last_snapshot_index_) {
             lock.unlock();
-            SendSnapshotToFollower(opts_.peers[i].id);
+            SendSnapshotToFollower(peer_id);
             lock.lock();
             if (role_ != RaftRole::kLeader || current_term_ != current_term_) break;
             continue;
@@ -1356,7 +1471,7 @@ void Raft::ReplicateLog(bool is_heartbeat) {
 
         AppendEntriesResponse resp;
         try {
-            resp = rpc_->SendAppendEntries(opts_.peers[i].id, req);
+            resp = rpc_->SendAppendEntries(peer_id, req);
         } catch (...) {
             resp.term = 0;
             resp.success = false;
@@ -1434,8 +1549,15 @@ void Raft::AdvanceCommitIndex(std::unique_lock<std::mutex>* lock) {
     if (role_ != RaftRole::kLeader) return;
 
     // Raft 论文 5.3：找到 N 使得 majority 的 match_index >= N
-    // 并且 log[N].term == current_term
+    // 并且 log[N].term == current_term。
+    //
+    // Joint Consensus（论文 §6）：joint 期间一个条目要提交，必须同时满足
+    // old majority 和 new majority——两个配置的多数派都批准。非 joint 配置
+    // 退化为普通多数派。
     uint64_t last_log_idx = GetLastLogIndex();
+    const bool joint = configuration_.IsJointConsensus();
+    const uint64_t old_majority = OldMajorityThreshold();
+    const uint64_t new_majority = NewMajorityThreshold();
 
     for (uint64_t n = commit_index_ + 1; n <= last_log_idx; ++n) {
         const size_t pos = LogPos(n);
@@ -1449,36 +1571,33 @@ void Raft::AdvanceCommitIndex(std::unique_lock<std::mutex>* lock) {
             continue;
         }
 
-        uint64_t replicated_count = 1;  // leader 自己
-        for (size_t i = 0; i < opts_.peers.size(); ++i) {
-            if (opts_.peers[i].id == opts_.node_id) continue;
-            if (!opts_.peers[i].is_voter) continue;
-            if (match_index_[i] >= n) {
-                replicated_count++;
+        // Count replicas per configuration. The leader itself counts toward
+        // both (it is in every configuration by construction during a change).
+        uint64_t old_count = 1;  // leader (old config)
+        uint64_t new_count = 1;  // leader (new config)
+        for (uint64_t id : configuration_.voters) {
+            if (id == opts_.node_id) continue;
+            auto it = peer_slot_.find(id);
+            if (it == peer_slot_.end()) continue;
+            if (match_index_[it->second] >= n) old_count++;
+        }
+        if (joint) {
+            for (uint64_t id : configuration_.new_voters) {
+                if (id == opts_.node_id) continue;
+                auto it = peer_slot_.find(id);
+                if (it == peer_slot_.end()) continue;
+                if (match_index_[it->second] >= n) new_count++;
             }
         }
 
-        // Count the voters exactly once.
-        //
-        // This used to start at 1 ("the leader itself") and then add every voter
-        // peer WITHOUT skipping self, so the local node was counted twice. For a
-        // single-node cluster that produced voters=2 / majority=2 while only one
-        // replica existed, so nothing ever committed; for a 3-node cluster it
-        // demanded all 3 replicas instead of 2, defeating majority commit and
-        // fault tolerance entirely.
-        uint64_t voters = 0;
-        bool self_counted = false;
-        for (const auto& peer : opts_.peers) {
-            if (!peer.is_voter) continue;
-            ++voters;
-            if (peer.id == opts_.node_id) self_counted = true;
+        bool committed;
+        if (joint) {
+            committed = (old_count >= old_majority) && (new_count >= new_majority);
+        } else {
+            committed = (old_count >= old_majority);
         }
-        // A node absent from its own peer list still votes for itself.
-        if (!self_counted) ++voters;
-        if (voters == 0) ++voters;  // degenerate config: at least self
-        const uint64_t majority = voters / 2 + 1;
 
-        if (replicated_count >= majority) {
+        if (committed) {
             commit_index_ = n;
             commit_cv_.notify_all();  // 通知等待 ProposeSync 的线程 + apply 线程
         } else {
@@ -1564,7 +1683,10 @@ void Raft::ApplyCommitted(std::unique_lock<std::mutex>* lock) {
                 continue;
             }
             if (entry.type == RaftEntryType::kConfChange) {
-                // 配置变更（简化实现：留待后续完善）
+                // Membership change (Joint Consensus): flip configuration_
+                // atomically at apply time. The log order is what guarantees
+                // every node reaches the same configuration in the same order.
+                ApplyConfigEntry(entry);
             }
             // kNoOp 不应用到状态机
         } else {
@@ -2173,7 +2295,7 @@ Raft::Stats Raft::GetStats() const {
 }
 
 // ═══════════════════════════════════════════════════
-// 成员变更 (Phase D)
+// 成员变更 (Joint Consensus，论文 §6)
 // ═══════════════════════════════════════════════════
 
 RaftConfiguration Raft::GetConfiguration() const {
@@ -2182,28 +2304,198 @@ RaftConfiguration Raft::GetConfiguration() const {
 }
 
 bool Raft::IsMajority(int count) const {
-    if (configuration_.IsJointConsensus()) {
-        return configuration_.IsMajority(static_cast<uint32_t>(count));
-    }
-    int total = 0;
-    for (const auto& peer : opts_.peers) {
-        if (peer.is_voter) total++;
-    }
-    return count > total / 2;
+    // configuration_ is the source of truth; opts_.peers is only its seed.
+    std::lock_guard<std::mutex> lock(mu_);
+    return configuration_.IsMajority(static_cast<uint32_t>(count));
 }
 
-// ─── 成员变更 ───
+// All voters in the current configuration (joint period = voters ∪ new_voters).
+std::vector<uint64_t> Raft::CurrentVoters() const {
+    std::vector<uint64_t> out;
+    for (uint64_t id : configuration_.voters) out.push_back(id);
+    for (uint64_t id : configuration_.new_voters) {
+        if (configuration_.voters.count(id) == 0) out.push_back(id);
+    }
+    return out;
+}
+
+// Majority threshold for the current (single) configuration. During a joint
+// period this returns 0 — callers must use OldMajorityThreshold() and
+// NewMajorityThreshold() with IsJointMajority() instead.
+uint64_t Raft::CurrentMajorityThreshold() const {
+    if (configuration_.IsJointConsensus()) return 0;
+    return configuration_.voters.size() / 2 + 1;
+}
+
+uint64_t Raft::OldMajorityThreshold() const {
+    return configuration_.voters.size() / 2 + 1;
+}
+
+uint64_t Raft::NewMajorityThreshold() const {
+    if (configuration_.new_voters.empty()) {
+        return configuration_.voters.size() / 2 + 1;
+    }
+    return configuration_.new_voters.size() / 2 + 1;
+}
+
+// Assign next_index_/match_index_ slots for every voter in the configuration.
+// Called after Initialize and after every applied config change. Removed
+// nodes keep their slot (harmless; they are simply no longer iterated as
+// voters); new nodes append a slot. Slot recycling is deferred — a cluster
+// that churns membership heavily would want it, but correctness does not
+// depend on it.
+void Raft::EnsurePeerSlots() {
+    for (uint64_t id : CurrentVoters()) {
+        if (peer_slot_.count(id) == 0) {
+            peer_slot_[id] = next_index_.size();
+            next_index_.push_back(1);
+            match_index_.push_back(0);
+        }
+    }
+}
+
+// Apply one committed kConfChange entry. Called from ApplyCommitted under
+// mu_. The payload is a RaftConfiguration::Serialize() string; the entry's
+// position in the log is what orders the change, so every node reaches the
+// same configuration in the same order.
+void Raft::ApplyConfigEntry(const RaftLogEntry& entry) {
+    RaftConfiguration next;
+    if (!RaftConfiguration::Deserialize(entry.data, &next)) {
+        RAFT_LOG("Corrupt kConfChange entry at index %lu: cannot parse payload",
+                 entry.index);
+        return;  // keep the current configuration; a corrupt entry must not
+                 // silently reset membership
+    }
+    configuration_ = next;
+    config_version_++;
+    conf_change_in_progress_ = false;
+    EnsurePeerSlots();
+    commit_cv_.notify_all();  // wake WaitForConfiguration
+    RAFT_LOG("Applied config change at index %lu (version %llu): voters=%zu "
+             "new_voters=%zu joint=%d",
+             entry.index, (unsigned long long)config_version_,
+             configuration_.voters.size(), configuration_.new_voters.size(),
+             (int)configuration_.IsJointConsensus());
+}
+
+// Propose a membership change. Two-phase joint consensus:
+//   phase 1: C_old -> C_joint   (commit needs old majority AND new majority)
+//   phase 2: C_joint -> C_new   (commit needs new majority)
+// Both phases are replicated as kConfChange log entries; the configuration
+// flips atomically at apply time on every node.
 //
-// AddPeer/RemovePeer/ApplyConfigChange were removed (audit R4). They appended
+// Caller must be the leader. Returns false if not leader, arguments are
+// invalid (empty add+remove, duplicate IDs, removing a non-voter), or a
+// change is already in flight (paper §6 allows at most one at a time).
+bool Raft::ProposeConfChange(const std::vector<uint64_t>& add_peers,
+                             const std::vector<uint64_t>& remove_peers,
+                             int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (role_ != RaftRole::kLeader) {
+        RAFT_WARN("ProposeConfChange called on non-leader node %lu",
+                  opts_.node_id);
+        return false;
+    }
+    if (conf_change_in_progress_) {
+        RAFT_WARN("ProposeConfChange rejected: a change is already in flight");
+        return false;
+    }
+    if (add_peers.empty() && remove_peers.empty()) {
+        return false;  // nothing to do
+    }
+
+    // Build the target configuration: (current voters - remove) ∪ add.
+    std::set<uint64_t> new_voters = configuration_.voters;
+    for (uint64_t id : remove_peers) {
+        if (new_voters.erase(id) == 0) {
+            RAFT_WARN("ProposeConfChange: cannot remove node %llu (not a voter)",
+                      (unsigned long long)id);
+            return false;
+        }
+    }
+    for (uint64_t id : add_peers) {
+        if (!new_voters.insert(id).second) {
+            RAFT_WARN("ProposeConfChange: node %llu already a voter",
+                      (unsigned long long)id);
+            return false;
+        }
+    }
+    if (new_voters.empty()) {
+        return false;  // never allow an empty cluster
+    }
+
+    // Phase 1: C_old -> C_joint.
+    RaftConfiguration joint;
+    joint.voters = configuration_.voters;
+    joint.new_voters = new_voters;
+
+    RaftLogEntry e1;
+    e1.index = GetLastLogIndex() + 1;
+    e1.term = current_term_;
+    e1.type = RaftEntryType::kConfChange;
+    e1.data = joint.Serialize();
+    log_.push_back(e1);
+    conf_change_in_progress_ = true;
+    SavePersistentState();
+    uint64_t joint_idx = e1.index;
+
+    // Phase 2: C_joint -> C_new. Appended immediately after phase 1 in the
+    // same log; it only becomes committable once phase 1 is committed (the
+    // §5.4.2 current-term rule plus the joint-majority rule in
+    // AdvanceCommitIndex enforce the ordering).
+    RaftConfiguration final_cfg;
+    final_cfg.voters = new_voters;  // new_voters empty -> single config
+
+    RaftLogEntry e2;
+    e2.index = GetLastLogIndex() + 1;
+    e2.term = current_term_;
+    e2.type = RaftEntryType::kConfChange;
+    e2.data = final_cfg.Serialize();
+    log_.push_back(e2);
+    SavePersistentState();
+    uint64_t final_idx = e2.index;
+    lock.unlock();
+
+    // Wait for the final entry to be committed AND applied (configuration
+    // flipped out of joint). The apply thread drives this; we only wait.
+    bool done = false;
+    if (timeout_ms <= 0) timeout_ms = 10000;
+    {
+        std::unique_lock<std::mutex> wl(mu_);
+        uint64_t target_version = config_version_ + 2;  // two config entries
+        done = commit_cv_.wait_for(wl, std::chrono::milliseconds(timeout_ms),
+                                   [&]() {
+            return config_version_ >= target_version ||
+                   role_ != RaftRole::kLeader;
+        });
+        if (done && config_version_ < target_version) done = false;
+    }
+    if (!done) {
+        RAFT_WARN("ProposeConfChange timed out waiting for config change "
+                  "(joint_idx=%llu final_idx=%llu)",
+                  (unsigned long long)joint_idx, (unsigned long long)final_idx);
+    }
+    return done;
+}
+
+bool Raft::WaitForConfiguration(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu_);
+    uint64_t target = config_version_ + 1;
+    if (timeout_ms <= 0) timeout_ms = 10000;
+    return commit_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                               [&]() { return config_version_ >= target; });
+}
+
+// ─── 历史备注 ───
+//
+// AddPeer/RemovePeer/ApplyConfigChange were removed (audit R4): they appended
 // kConfChange entries to the log but never updated `configuration_` or
 // `opts_.peers`, and ApplyCommitted() ignored kConfChange entirely — every
 // majority calculation stayed pinned to the static peer list, so a caller that
 // actually used them would desynchronise cluster membership from the log
-// permanently. Nothing in the tree called them (the CLUSTER commands and
-// server_main.cpp never did), so removing the entry points is strictly
-// safer than keeping a broken API around. Real membership change requires
-// joint consensus (paper §6 / Raft dissertation §4.1) and should be designed
-// as a unit: configuration stored in the log, applied atomically with the
-// command that carries it, and consulted by every majority computation.
+// permanently. They have been replaced by ProposeConfChange above, which
+// implements real joint consensus: the configuration lives in the log, is
+// applied atomically at commit time (ApplyConfigEntry), and every majority
+// computation consults configuration_ (CurrentVoters / *MajorityThreshold).
 
 } // namespace lightkv

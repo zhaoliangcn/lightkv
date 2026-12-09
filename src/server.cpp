@@ -1,4 +1,4 @@
-﻿#include "lightkv/server.h"
+#include "lightkv/server.h"
 #include "lightkv/db_impl.h"
 #include "lightkv/zset_index.h"
 #include "lightkv/watch.h"
@@ -5095,6 +5095,57 @@ return resp_ok();
             info += "role:" + role_str + "\n";
             info += "leader_id:" + std::to_string(s.leader_id) + "\n";
             return resp_bulk_string(info);
+        } else if (subcmd == "CONFIG") {
+            // Joint Consensus 成员变更（论文 §6）。
+            //   CLUSTER CONFIG                          → 查看当前配置
+            //   CLUSTER CONFIG ADD <id> [id...]         → 提议加入节点
+            //   CLUSTER CONFIG REMOVE <id> [id...]      → 提议移除节点
+            // 变更经 Raft 日志复制，在各节点 apply 时原子切换配置；
+            // 同一时刻至多一个变更进行中。
+            if (!raft_) return resp_error("ERR Raft not enabled");
+            if (args.size() < 3) {
+                // 查看当前配置
+                auto cfg = raft_->GetConfiguration();
+                auto join = [](const std::set<uint64_t>& s) {
+                    std::string out;
+                    bool first = true;
+                    for (uint64_t id : s) {
+                        if (!first) out += ",";
+                        out += std::to_string(id);
+                        first = false;
+                    }
+                    return out;
+                };
+                std::string info;
+                info += "voters:" + join(cfg.voters) + "\n";
+                info += "new_voters:" + join(cfg.new_voters) + "\n";
+                info += "joint:" + std::string(cfg.IsJointConsensus() ? "yes" : "no") + "\n";
+                return resp_bulk_string(info);
+            }
+            std::string action = args[2];
+            for (auto& c : action) c = static_cast<char>(toupper(c));
+            if (args.size() < 4) {
+                return resp_error("ERR CLUSTER CONFIG ADD/REMOVE requires at least one node id");
+            }
+            std::vector<uint64_t> ids;
+            for (size_t i = 3; i < args.size(); ++i) {
+                char* end = nullptr;
+                unsigned long long v = std::strtoull(args[i].c_str(), &end, 10);
+                if (end != args[i].c_str() + args[i].size() || v == 0) {
+                    return resp_error("ERR invalid node id '" + args[i] + "'");
+                }
+                ids.push_back(static_cast<uint64_t>(v));
+            }
+            if (action == "ADD") {
+                bool ok = raft_->ProposeConfChange(ids, {});
+                return ok ? resp_ok()
+                          : resp_error("ERR config change rejected (not leader, invalid, or already in progress)");
+            } else if (action == "REMOVE") {
+                bool ok = raft_->ProposeConfChange({}, ids);
+                return ok ? resp_ok()
+                          : resp_error("ERR config change rejected (not leader, invalid, or already in progress)");
+            }
+            return resp_error("ERR unknown CLUSTER CONFIG action '" + args[2] + "'");
         } else {
             return resp_error("ERR unknown subcommand '" + args[1] + "'");
         }

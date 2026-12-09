@@ -17,6 +17,7 @@
 #include <set>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace lightkv {
 
@@ -164,15 +165,34 @@ struct InstallSnapshotChunkResponse {
 };
 
 // ─── 集群配置（Joint Consensus 成员变更用） ───
+//
+// Joint Consensus（论文 §6 / Raft dissertation §4.1）：成员变更分两阶段。
+//   阶段 1：C_old → C_joint（voters=C_old, new_voters=C_new）
+//           提交需要 C_old 的多数派 AND C_new 的多数派同时同意。
+//   阶段 2：C_joint → C_new（voters=C_new, new_voters 清空）
+//           提交只需要 C_new 的多数派同意。
+// 任何时刻至多一个配置变更在进行中；joint 期间两个配置的多数派都必须
+// 批准，因此不会出现两个独立多数派（split brain）。
+//
+// `configuration_` 是多数派的唯一真相源：选举、提交、复制的目标集合全部
+// 由它派生，而不是静态的 opts_.peers。
 struct RaftConfiguration {
     std::set<uint64_t> voters;       // 当前配置投票节点
-    std::set<uint64_t> new_voters;   // 新配置投票节点（过渡期）
+    std::set<uint64_t> new_voters;   // 新配置投票节点（joint 期间非空）
 
     bool IsJointConsensus() const { return !new_voters.empty(); }
 
     bool IsVoter(uint64_t node_id) const {
         return voters.count(node_id) > 0 ||
                (!new_voters.empty() && new_voters.count(node_id) > 0);
+    }
+
+    // 旧配置（joint 期间 = voters；否则 = voters）
+    bool IsOldVoter(uint64_t node_id) const { return voters.count(node_id) > 0; }
+    // 新配置（joint 期间 = new_voters；否则 = voters）
+    bool IsNewVoter(uint64_t node_id) const {
+        return new_voters.empty() ? voters.count(node_id) > 0
+                                  : new_voters.count(node_id) > 0;
     }
 
     size_t GetVoterCount() const {
@@ -182,10 +202,27 @@ struct RaftConfiguration {
         return all.size();
     }
 
+    // 单一配置的多数派判定（非 joint 语义）。
     bool IsMajority(uint32_t votes) const {
         if (new_voters.empty()) return votes > voters.size() / 2;
         return votes > GetVoterCount() / 2;
     }
+
+    // Joint Consensus 提交判定：需要 old majority AND new majority 同时满足。
+    // 非 joint 配置退化为普通多数派。
+    bool IsJointMajority(uint32_t old_votes, uint32_t new_votes) const {
+        if (new_voters.empty()) return old_votes > voters.size() / 2;
+        return old_votes > voters.size() / 2 &&
+               new_votes > new_voters.size() / 2;
+    }
+
+    // 序列化（kConfChange 日志条目负载）：
+    //   "JOINT|<old1,old2,...>|<new1,new2,...>"  或
+    //   "SIMPLE|<v1,v2,...>"
+    // 空段表示空集合。
+    std::string Serialize() const;
+    // 反序列化。返回 false 表示负载畸形。
+    static bool Deserialize(const std::string& data, RaftConfiguration* out);
 };
 
 // ─── 回调接口：状态机应用和 RPC 发送 ───
@@ -293,6 +330,35 @@ public:
     // result: 可为 nullptr；非空时接收状态机执行该命令产生的响应
     bool ProposeSync(const std::string& data, int timeout_ms = 5000,
                      std::string* result = nullptr);
+
+    // ─── 成员变更（Joint Consensus，论文 §6） ───
+    //
+    // 在 leader 上发起一次集群配置变更。变更通过 kConfChange 日志条目复制，
+    // 在**每个节点 apply 该条目时**原子地切换 configuration_——因此所有节点
+    // 的配置视图由日志顺序保证一致，不会出现部分节点用旧多数派、部分用新
+    // 多数派的分裂状态。
+    //
+    // 两阶段流程（调用方无需感知，ProposeConfChange 内部完成）：
+    //   1. 提交 C_old → C_joint 条目（需要 old majority + new majority）
+    //   2. 提交 C_joint → C_new 条目（需要 new majority）
+    // 本方法是异步的：返回时变更条目已提交到日志，但配置切换在 apply 时
+    // 发生。用 WaitForConfiguration 等待变更落地。
+    //
+    // add_peers / remove_peers：要加入 / 移出的节点 ID。新配置 = (当前
+    // voters - remove) ∪ add。返回 false 表示非 leader、参数非法、或已有
+    // 变更在进行中（同一时刻至多一个变更）。
+    bool ProposeConfChange(const std::vector<uint64_t>& add_peers,
+                           const std::vector<uint64_t>& remove_peers,
+                           int timeout_ms = 10000);
+
+    // 等待配置变更落地（configuration_ 不再处于 joint 状态且等于期望值）。
+    // 返回 false 表示超时。node_id 参数用于校验本节点是否仍在新配置中。
+    bool WaitForConfiguration(int timeout_ms = 10000);
+
+    // 当前配置（只读快照）
+    RaftConfiguration GetConfiguration() const;
+    // 当前配置的多数派判定（votes 是否超过半数）
+    bool IsMajority(int count) const;
 
     // 设置 RPC 回调（必须在 Start() 之前调用）
     void SetRPC(RaftRPC* rpc) {
@@ -402,14 +468,24 @@ private:
     // 压缩日志：删除快照之前的条目（仅在快照成功生成后调用）
     void CompactLog(uint64_t snap_index);
 
-    // ─── 成员变更 ───
-    // AddPeer/RemovePeer/ApplyConfigChange 已移除（审计 R4）：它们只往日志里
-    // append kConfChange 条目，却从不更新 configuration_/opts_.peers，且
-    // ApplyCommitted() 完全忽略 kConfChange——多数派计算永远基于静态 peer
-    // 列表，真正调用会让集群成员与日志永久脱节。全树无调用方。真正的成员
-    // 变更需要 joint consensus（论文 §6），应作为整体设计后再接入。
-    RaftConfiguration GetConfiguration() const;
-    bool IsMajority(int count) const;
+    // ─── 成员变更（内部） ───
+    // 多数派计算的唯一真相源是 configuration_（由 Initialize 从 opts_.peers
+    // 填充，成员变更时由 apply 原子切换）。下列辅助函数从 configuration_
+    // 派生投票者集合与多数派阈值，供选举/提交/复制使用。
+    //
+    // 收集当前配置下的全部投票者 ID（joint 期间 = voters ∪ new_voters）。
+    std::vector<uint64_t> CurrentVoters() const;
+    // 当前配置的多数派阈值（joint 期间返回 0，表示需要 joint 判定）。
+    uint64_t CurrentMajorityThreshold() const;
+    // joint 期间的 old/new 多数派阈值。
+    uint64_t OldMajorityThreshold() const;
+    uint64_t NewMajorityThreshold() const;
+    // 应用一条已提交的 kConfChange 条目（apply 时调用，持 mu_）。
+    void ApplyConfigEntry(const RaftLogEntry& entry);
+    // 为配置中的每个投票者分配 next_index_/match_index_ 槽位（配置变更
+    // 后调用，持 mu_）。新增节点追加槽位，移除节点保留槽位但不再参与
+    // 多数派/复制（槽位回收留待后续优化）。
+    void EnsurePeerSlots();
 
     // ─── 快照管理 (Phase C) ───
     // 向落后节点发送快照（由 Leader 调用）。
@@ -539,8 +615,18 @@ private:
     std::string snapshot_data_;
     uint64_t snapshot_threshold_ = 10000;  // 日志条目数超过此值触发自动快照
 
-    // ─── 成员变更 (Phase D) ───
-    RaftConfiguration configuration_;  // 当前集群配置（Joint Consensus）
+    // ─── 成员变更 (Phase D / Joint Consensus) ───
+    // 当前集群配置。多数派计算的唯一真相源：选举/提交/复制的目标集合全部
+    // 由它派生（CurrentVoters / *MajorityThreshold），而不是静态 opts_.peers。
+    // Initialize 时从 opts_.peers 填充；成员变更时由 apply 原子切换。
+    RaftConfiguration configuration_;
+    // 节点 ID → next_index_/match_index_ 槽位。配置变更可能引入 opts_.peers
+    // 之外的新节点（learner 晋升），槽位按需追加；索引即槽位。
+    std::unordered_map<uint64_t, size_t> peer_slot_;
+    // 成员变更进行中标志（同一时刻至多一个变更，论文 §6 要求）。
+    bool conf_change_in_progress_ = false;
+    // WaitForConfiguration 用：配置版本号，每次 apply kConfChange 递增。
+    uint64_t config_version_ = 0;
 };
 
 // ─── 序列化辅助 ───

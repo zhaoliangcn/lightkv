@@ -1567,6 +1567,122 @@ void TestPreVoteDoesNotConsumeVoteBudget() {
     lightkv_remove_tree(dir);
 }
 
+// ─── Joint Consensus membership change (third-round coverage) ───────────
+
+// RaftConfiguration::Serialize/Deserialize must round-trip both single and
+// joint configurations, including empty sets and multi-node sets.
+void TestConfigurationSerializeRoundTrip() {
+    // Single config: 3 voters.
+    {
+        RaftConfiguration c;
+        c.voters = {1, 2, 3};
+        std::string s = c.Serialize();
+        RaftConfiguration out;
+        assert(RaftConfiguration::Deserialize(s, &out));
+        assert(out.voters == c.voters);
+        assert(out.new_voters.empty());
+        assert(!out.IsJointConsensus());
+    }
+    // Joint config: old {1,2,3}, new {1,2,4}.
+    {
+        RaftConfiguration c;
+        c.voters = {1, 2, 3};
+        c.new_voters = {1, 2, 4};
+        std::string s = c.Serialize();
+        RaftConfiguration out;
+        assert(RaftConfiguration::Deserialize(s, &out));
+        assert(out.voters == c.voters);
+        assert(out.new_voters == c.new_voters);
+        assert(out.IsJointConsensus());
+    }
+    // Empty new_voters in a JOINT payload is degenerate; Deserialize keeps it
+    // (the caller must not rely on Deserialize to reject it), but a SIMPLE
+    // payload with empty voters is representable and round-trips.
+    {
+        RaftConfiguration c;  // empty voters
+        std::string s = c.Serialize();
+        RaftConfiguration out;
+        assert(RaftConfiguration::Deserialize(s, &out));
+        assert(out.voters.empty());
+    }
+    // Single voter.
+    {
+        RaftConfiguration c;
+        c.voters = {42};
+        std::string s = c.Serialize();
+        RaftConfiguration out;
+        assert(RaftConfiguration::Deserialize(s, &out));
+        assert(out.voters == c.voters);
+    }
+}
+
+// The majority rules that drive commit and elections:
+//  - single config: votes > N/2
+//  - joint config: commit needs old majority AND new majority
+void TestConfigurationMajorityRules() {
+    // Single config of 3: majority is 2.
+    {
+        RaftConfiguration c;
+        c.voters = {1, 2, 3};
+        assert(!c.IsMajority(1));
+        assert(c.IsMajority(2));
+        assert(c.IsMajority(3));
+        assert(c.IsJointMajority(2, 0));  // non-joint: only old counts
+        assert(!c.IsJointMajority(1, 0));
+    }
+    // Joint config: old {1,2,3}, new {1,2,4}.
+    // old majority = 2, new majority = 2.
+    {
+        RaftConfiguration c;
+        c.voters = {1, 2, 3};
+        c.new_voters = {1, 2, 4};
+        assert(c.IsJointConsensus());
+        // Both majorities satisfied.
+        assert(c.IsJointMajority(2, 2));
+        assert(c.IsJointMajority(3, 3));
+        // Old majority only: NOT enough during joint.
+        assert(!c.IsJointMajority(3, 1));
+        // New majority only: NOT enough during joint.
+        assert(!c.IsJointMajority(1, 2));
+        // Neither: not enough.
+        assert(!c.IsJointMajority(1, 1));
+    }
+    // IsVoter / IsOldVoter / IsNewVoter across a joint config.
+    {
+        RaftConfiguration c;
+        c.voters = {1, 2, 3};
+        c.new_voters = {1, 2, 4};
+        assert(c.IsVoter(1) && c.IsVoter(3) && c.IsVoter(4));
+        assert(!c.IsVoter(9));
+        assert(c.IsOldVoter(3) && !c.IsOldVoter(4));
+        assert(c.IsNewVoter(4) && !c.IsNewVoter(3));
+        assert(c.GetVoterCount() == 4);  // union {1,2,3,4}
+    }
+}
+
+// Malformed kConfChange payloads must be rejected, not silently applied.
+void TestConfigurationRejectsMalformedPayload() {
+    RaftConfiguration out;
+    // Garbage.
+    assert(!RaftConfiguration::Deserialize("garbage", &out));
+    // Unknown kind.
+    assert(!RaftConfiguration::Deserialize("WEIRD|1,2", &out));
+    // JOINT with missing second bar.
+    assert(!RaftConfiguration::Deserialize("JOINT|1,2", &out));
+    // SIMPLE with a non-numeric id.
+    assert(!RaftConfiguration::Deserialize("SIMPLE|1,abc", &out));
+    // SIMPLE with an empty element (trailing comma).
+    assert(!RaftConfiguration::Deserialize("SIMPLE|1,2,", &out));
+    // JOINT with empty old voters is degenerate (a joint config must keep the
+    // old configuration) — rejected.
+    assert(!RaftConfiguration::Deserialize("JOINT||1,2", &out));
+    // Valid payloads still work.
+    assert(RaftConfiguration::Deserialize("SIMPLE|1,2,3", &out));
+    assert(out.voters.size() == 3);
+    assert(RaftConfiguration::Deserialize("JOINT|1,2|2,3", &out));
+    assert(out.voters.size() == 2 && out.new_voters.size() == 2);
+}
+
 int main() {
     TestSnapshotRefusedWhenStateMachineCannotSnapshot();
     TestSnapshotCompactsWhenStateMachineWorks();
@@ -1598,6 +1714,11 @@ int main() {
     TestNewLeaderSeedsNextIndexFromSnapshotBaseline();
     TestPreVoteProbeDoesNotDisturb();
     TestPreVoteDoesNotConsumeVoteBudget();
+
+    // Joint Consensus membership change (third-round coverage).
+    TestConfigurationSerializeRoundTrip();
+    TestConfigurationMajorityRules();
+    TestConfigurationRejectsMalformedPayload();
 
     std::cout << "All Raft tests passed!" << std::endl;
     return 0;
