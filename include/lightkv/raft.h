@@ -624,6 +624,10 @@ private:
     // 由它派生（CurrentVoters / *MajorityThreshold），而不是静态 opts_.peers。
     // Initialize 时从 opts_.peers 填充；成员变更时由 apply 原子切换。
     RaftConfiguration configuration_;
+    // configuration_ 是否已从持久化状态恢复。true 时 Initialize 不得再用
+    // opts_.peers 覆盖它——否则一次成员变更 + 日志压缩 + 重启会让集群悄悄
+    // 回退到启动时的成员表（kConfChange 条目已被压缩掉，无从重新推导）。
+    bool persisted_config_ = false;
     // 节点 ID → next_index_/match_index_ 槽位。配置变更可能引入 opts_.peers
     // 之外的新节点（learner 晋升），槽位按需追加；索引即槽位。
     std::unordered_map<uint64_t, size_t> peer_slot_;

@@ -286,3 +286,18 @@ R4 从「移除伪实现入口」升级为**完整的 Joint Consensus 实现**�
 新增端到端测试 `TestProposeConfChangeEndToEnd`：4 节点集群（RoutingRPC 真实路由）→ 加节点 4（验证 joint 双多数派提交、全节点收敛、配置最终为 {1,2,3,4}）→ 删节点 4（验证 in-progress 标志清除、集群可再次变更）。follower 收敛采用轮询等待（异步复制的正确断言方式）。
 
 **验证**：ctest 18/18 通过（raft_test 30 项、cluster_test 94 项、db_test 含 compaction/崩溃恢复）。
+
+### 第六轮修复（2026-12-10）：配置持久化 + 变更守卫收尾 + 工作区清理
+
+| 项 | 内容 |
+|----|------|
+| **configuration_ 持久化** | `SavePersistentState` 尾段新增 `config_version(8) | config_len(4) | config_data`；`LoadPersistentState` 向后兼容解析（老文件无此段→回退 opts_.peers 种子；损坏段→大声报错后回退）。**修复的真实缺陷**：kConfChange 条目会被日志压缩掉，压缩后配置只存在于内存——一次成员变更 + 压缩 + 重启会让集群悄悄回退到启动成员表 |
+| **persisted_config_ 标志** | `Initialize` 仅在未从持久化状态恢复配置时才用 opts_.peers 播种；`ApplyConfigEntry` 置位 |
+| **conf_change_in_progress_ 守卫** | final 等待超时/失去 leader 时清除标志（原先会永久卡住后续变更）；phase 2 追加倍查「配置已越过 joint」避免重复 final 条目 |
+| **工作区清理** | `website/`（静态站点，其 README 自述为唯一权威来源）纳入 git；`.gitignore` 补充 `build-fix/`、`_probe/` |
+
+新增 2 项测试：`TestConfigurationSurvivesRestart`（配置变更→持久化→重启→新节点以旧 peers 启动仍恢复新配置）、`TestConfigurationAbsentSectionFallsBackToSeed`（老格式文件回退种子）。
+
+**验证**：ctest 18/18 通过（raft_test 32 项、cluster_test 94 项）。
+
+**排查记录**：新增的持久化测试首次运行时报告「Corrupt raft state」，逐字节排查后确认是**测试手写的旧格式文件用了大端 lambda**，而 `raft_encoding::PutFixed*` 是小端——库代码本身字节序一致，修正测试后通过。`ReadFixed64/32` 顺带改写为显式移位形式（语义不变，仅为清晰）。

@@ -68,11 +68,17 @@ namespace {
 // in raft_encoding index src.data() without any validation, which turns one
 // corrupted length field into an out-of-bounds read (audit R2). Every decoder
 // in this file goes through these instead.
+//
+// BYTE ORDER: PutFixed32/PutFixed64 write LITTLE-endian (low byte first), and
+// these readers match: src[off] is the LEAST significant byte. (The explicit
+// shift form below is semantically identical to the previous i=n-1..0 loop,
+// which also landed src[off+0] in the low position — rewritten only for
+// clarity after a byte-order scare during the config-persistence work.)
 bool ReadFixed64(const char* src, size_t src_len, size_t off, uint64_t* out) {
     if (off + 8 > src_len) return false;
     uint64_t v = 0;
-    for (int i = 7; i >= 0; --i) {
-        v = (v << 8) | static_cast<uint8_t>(src[off + i]);
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(static_cast<uint8_t>(src[off + i])) << (i * 8);
     }
     *out = v;
     return true;
@@ -81,8 +87,8 @@ bool ReadFixed64(const char* src, size_t src_len, size_t off, uint64_t* out) {
 bool ReadFixed32(const char* src, size_t src_len, size_t off, uint32_t* out) {
     if (off + 4 > src_len) return false;
     uint32_t v = 0;
-    for (int i = 3; i >= 0; --i) {
-        v = (v << 8) | static_cast<uint8_t>(src[off + i]);
+    for (int i = 0; i < 4; ++i) {
+        v |= static_cast<uint32_t>(static_cast<uint8_t>(src[off + i])) << (i * 8);
     }
     *out = v;
     return true;
@@ -286,14 +292,20 @@ Status Raft::Initialize(const std::string& db_path) {
         return Status::InvalidArgument("Raft node_id not found in peers list");
     }
 
-    // Seed the configuration from the static peer list. configuration_ is the
-    // single source of truth for every majority computation from here on
-    // (elections, commits, replication targets); opts_.peers is only its
-    // initial value. Membership changes replace it atomically at apply time
-    // (see ApplyConfigEntry / ProposeConfChange).
-    for (const auto& peer : opts_.peers) {
-        if (peer.is_voter) {
-            configuration_.voters.insert(peer.id);
+    // Seed the configuration. If LoadPersistentState() already restored a
+    // configuration from raft_state.dat (written by a previous run that had
+    // gone through a membership change), that restored value wins: the log may
+    // since have been compacted past the kConfChange entries that produced it,
+    // so there is nothing left to re-derive it from, and re-seeding from the
+    // static opts_.peers would silently revert the cluster to its startup
+    // membership (audit R4 follow-up). Only a first start — or a state file
+    // written before configurations were persisted — falls through to the
+    // opts_.peers seed below.
+    if (!persisted_config_) {
+        for (const auto& peer : opts_.peers) {
+            if (peer.is_voter) {
+                configuration_.voters.insert(peer.id);
+            }
         }
     }
     // Assign a next_index_/match_index_ slot to every voter. peer_slot_ maps
@@ -1894,6 +1906,7 @@ Status Raft::SavePersistentState() {
     // 持久化格式：
     // current_term(8) | voted_for(8) | last_snapshot_index(8) | last_snapshot_term(8)
     // | log_count(4) | [entry_size(4) + entry_data] * log_count
+    // | config_version(8) | config_len(4) | config_data      ← 新增（可选尾段）
     std::string buf;
     raft_encoding::PutFixed64(&buf, current_term_);
     raft_encoding::PutFixed64(&buf, voted_for_);
@@ -1907,6 +1920,16 @@ Status Raft::SavePersistentState() {
         raft_encoding::PutFixed32(&buf, static_cast<uint32_t>(serialized.size()));
         buf.append(serialized);
     }
+
+    // configuration_ 必须落盘（audit R4 后续）：kConfChange 条目会被日志压缩
+    // 掉，压缩后日志里不再有任何记录能重新推导当前配置。不落盘的话，一次
+    // 成员变更 + 压缩 + 重启会让集群悄悄回退到启动时的 opts_.peers 成员表。
+    // 尾段格式：config_version(8) | config_len(4) | config_data（老文件没有
+    // 这段，加载端按缺失处理，向后兼容）。
+    std::string config_blob = configuration_.Serialize();
+    raft_encoding::PutFixed64(&buf, config_version_);
+    raft_encoding::PutFixed32(&buf, static_cast<uint32_t>(config_blob.size()));
+    buf.append(config_blob);
 
     // 原子写入：先写临时文件，再 rename
     std::string path = RaftStatePath();
@@ -2054,6 +2077,41 @@ Status Raft::LoadPersistentState(const std::string& db_path) {
             dummy.type = RaftEntryType::kNoOp;
             log_.push_back(dummy);
             log_base_ = 0;
+        }
+    }
+
+    // Optional trailing configuration section (audit R4 follow-up). New files
+    // carry config_version(8) | config_len(4) | config_data; files written
+    // before this existed simply end after the log, in which case
+    // persisted_config_ stays false and Initialize() falls back to seeding
+    // from opts_.peers. A present-but-corrupt config section is rejected
+    // loudly rather than silently reverted to the startup membership.
+    persisted_config_ = false;
+    if (need(8 + 4)) {
+        uint64_t cfg_version = rd64();
+        uint32_t cfg_len = rd32();
+        if (need(cfg_len)) {
+            RaftConfiguration restored;
+            std::string cfg_blob(buf.data() + off, cfg_len);
+            if (RaftConfiguration::Deserialize(cfg_blob, &restored)) {
+                configuration_ = restored;
+                config_version_ = cfg_version;
+                persisted_config_ = true;
+                RAFT_LOG("Restored persisted configuration: version=%llu "
+                         "voters=%zu new_voters=%zu joint=%d",
+                         (unsigned long long)config_version_,
+                         configuration_.voters.size(),
+                         configuration_.new_voters.size(),
+                         (int)configuration_.IsJointConsensus());
+            } else {
+                RAFT_LOG("Corrupt persisted configuration section (version=%llu, "
+                         "%u bytes): falling back to opts_.peers seed",
+                         (unsigned long long)cfg_version, cfg_len);
+            }
+        } else {
+            RAFT_LOG("Truncated persisted configuration section (%u bytes declared, "
+                     "%zu left): falling back to opts_.peers seed",
+                     cfg_len, buf.size() - off);
         }
     }
 
@@ -2424,6 +2482,8 @@ void Raft::ApplyConfigEntry(const RaftLogEntry& entry) {
     }
     configuration_ = next;
     config_version_++;
+    persisted_config_ = true;  // a live configuration now exists; it must
+                               // survive restarts via SavePersistentState
     conf_change_in_progress_ = false;
     EnsurePeerSlots();
     commit_cv_.notify_all();  // wake WaitForConfiguration
@@ -2432,24 +2492,6 @@ void Raft::ApplyConfigEntry(const RaftLogEntry& entry) {
              entry.index, (unsigned long long)config_version_,
              configuration_.voters.size(), configuration_.new_voters.size(),
              (int)configuration_.IsJointConsensus());
-
-    // A membership change alters who the leader must replicate to and how
-    // many votes count. On the LEADER, re-run replication immediately so the
-    // new configuration takes effect without waiting for the next heartbeat
-    // tick — otherwise a follower that joined mid-flight (or a removed voter)
-    // can be left behind until the next cycle, and a test that proposes a
-    // second change right after the first can observe a stale replication
-    // state. AdvanceCommitIndex is also re-run so the new majority rule is
-    // applied to any entries that were blocked under the old configuration.
-    if (role_ == RaftRole::kLeader) {
-        // ReplicateLog / AdvanceCommitIndex take mu_ themselves; we are called
-        // from ApplyCommitted which may hold the caller's lock. Schedule the
-        // refresh on the next replication tick instead of recursing here to
-        // avoid re-entering mu_ / the apply loop. The replication thread runs
-        // every heartbeat_interval_ms, so the delay is bounded and small.
-        // (No state change needed here; the next ReplicateLog picks up the
-        // new configuration_.)
-    }
 }
 
 // Propose a membership change. Two-phase joint consensus:
@@ -2560,6 +2602,18 @@ bool Raft::ProposeConfChange(const std::vector<uint64_t>& add_peers,
         conf_change_in_progress_ = false;
         return false;
     }
+    if (conf_change_in_progress_ && configuration_.IsJointConsensus()) {
+        // Another leader (or a retry after a term change) already drove the
+        // joint phase to completion and possibly the final phase too. Do not
+        // append a second final entry on top of a configuration that has
+        // already moved past the joint we proposed — that would desynchronise
+        // the log from the configuration history.
+        lg.unlock();
+        RAFT_WARN("ProposeConfChange: configuration already advanced past the "
+                  "joint phase (version=%llu); abandoning duplicate final entry",
+                  (unsigned long long)config_version_);
+        return false;
+    }
     RaftConfiguration final_cfg;
     final_cfg.voters = new_voters;  // new_voters empty -> single config
 
@@ -2590,6 +2644,15 @@ bool Raft::ProposeConfChange(const std::vector<uint64_t>& add_peers,
         RAFT_WARN("ProposeConfChange timed out waiting for config change "
                   "(joint_idx=%llu final_idx=%llu)",
                   (unsigned long long)joint_idx, (unsigned long long)final_idx);
+        // Clear the in-progress guard on timeout OR leadership loss (audit
+        // follow-up). The final entry may still commit later (the log is
+        // durable), but leaving the flag set would block every future
+        // ProposeConfChange on this leader until it steps down and re-elects.
+        // The next leader drives the change to completion from the log
+        // regardless; this node simply allows a retry of a NEW change instead
+        // of wedging.
+        std::lock_guard<std::mutex> lg(mu_);
+        conf_change_in_progress_ = false;
     }
     return done;
 }

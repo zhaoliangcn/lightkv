@@ -1866,6 +1866,135 @@ void TestConfigurationRejectsMalformedPayload() {
     assert(out.voters.size() == 2 && out.new_voters.size() == 2);
 }
 
+// ─── Configuration persistence (audit R4 follow-up) ─────────────────────
+//
+// configuration_ must survive a restart. kConfChange log entries are
+// compacted away once a snapshot is taken, so the persisted state file is the
+// ONLY place the current membership lives after compaction. Without this, a
+// membership change + compaction + restart silently reverts the cluster to
+// the static opts_.peers seed.
+void TestConfigurationSurvivesRestart() {
+    const std::string dir = lightkv_test_tmp() + "/lightkv_raft_config_persist";
+    lightkv_remove_tree(dir);
+
+    // Phase 1: a node whose configuration is changed and persisted.
+    {
+        CountingSnapshotSM sm;
+        NullRPC rpc;
+        Raft raft(MakeSingleNodeOptions(), &sm, &rpc);
+        assert(raft.Initialize(dir).ok());
+        SeedAppliedEntries(&raft, 10);
+
+        // Drive the configuration to {1,2,3,4} by applying a kConfChange
+        // entry directly (the same payload ProposeConfChange would log).
+        RaftConfiguration target;
+        target.voters = {1, 2, 3, 4};
+        RaftLogEntry e;
+        e.index = raft.GetStats().log_count;  // any index; ApplyConfigEntry
+        e.term = raft.GetCurrentTerm();       // does not validate the index
+        e.type = RaftEntryType::kConfChange;
+        e.data = target.Serialize();
+        // ApplyConfigEntry is private; go through the public apply path by
+        // committing the entry via HandleAppendEntries + a leader_commit that
+        // covers it. Simpler: use the single-node leader path — append the
+        // entry as a command is not enough, so drive it through the same
+        // mechanism ProposeConfChange uses: append + commit + apply.
+        AppendEntriesRequest req{};
+        req.term = raft.GetCurrentTerm();
+        req.leader_id = 1;
+        req.prev_log_index = raft.GetStats().log_count - 1;
+        req.prev_log_term = 1;
+        e.index = raft.GetStats().log_count;  // absolute index after the log
+        req.entries.push_back(e);
+        req.leader_commit = e.index;  // commit it immediately
+        auto resp = raft.HandleAppendEntries(req);
+        assert(resp.success);
+
+        // The configuration must now include node 4.
+        auto cfg = raft.GetConfiguration();
+        assert(cfg.voters.count(4));
+        assert(cfg.voters.size() == 4);
+
+        // Persist and stop.
+        raft.Stop();
+    }
+
+    // Phase 2: a FRESH node over the same directory, seeded with the OLD
+    // startup peer list {1,2,3} only. It must come back with {1,2,3,4} —
+    // the persisted configuration wins over the opts_.peers seed.
+    {
+        CountingSnapshotSM sm;
+        NullRPC rpc;
+        Raft raft(MakeSingleNodeOptions(), &sm, &rpc);  // peers = {1,2,3}
+        assert(raft.Initialize(dir).ok());
+
+        auto cfg = raft.GetConfiguration();
+        if (cfg.voters.size() != 4 || !cfg.voters.count(4)) {
+            std::fprintf(stderr, "  [persist] config did not survive restart: "
+                                 "voters=%zu has4=%d\n",
+                         cfg.voters.size(), (int)cfg.voters.count(4));
+        }
+        assert(cfg.voters.size() == 4);
+        assert(cfg.voters.count(4));
+        raft.Stop();
+    }
+
+    lightkv_remove_tree(dir);
+}
+
+// A state file written BEFORE configurations were persisted (no trailing
+// config section) must still load: the node falls back to the opts_.peers
+// seed instead of failing or reverting.
+void TestConfigurationAbsentSectionFallsBackToSeed() {
+    const std::string dir = lightkv_test_tmp() + "/lightkv_raft_config_nothing";
+    lightkv_remove_tree(dir);
+
+    // Write a state file by hand in the OLD format: header + log, no config
+    // section. Use the library's own PutFixed* writers so the byte order
+    // matches what SavePersistentState produces (little-endian).
+    std::string buf;
+    raft_encoding::PutFixed64(&buf, 1);  // current_term
+    raft_encoding::PutFixed64(&buf, 0);  // voted_for
+    raft_encoding::PutFixed64(&buf, 0);  // last_snapshot_index
+    raft_encoding::PutFixed64(&buf, 0);  // last_snapshot_term
+    raft_encoding::PutFixed32(&buf, 1);  // log_count = 1 (the dummy entry)
+    {
+        RaftLogEntry dummy;
+        dummy.index = 0;
+        dummy.term = 0;
+        dummy.type = RaftEntryType::kNoOp;
+        std::string ser = dummy.Serialize();
+        raft_encoding::PutFixed32(&buf, static_cast<uint32_t>(ser.size()));
+        buf.append(ser);
+    }
+    // NO config section appended.
+
+    std::filesystem::create_directories(dir);
+    {
+        std::string path = dir + "/raft_state.dat";
+        FILE* fp = fopen(path.c_str(), "wb");
+        assert(fp != nullptr);
+        fwrite(buf.data(), 1, buf.size(), fp);
+        fclose(fp);
+    }
+
+    CountingSnapshotSM sm;
+    NullRPC rpc;
+    Raft raft(MakeSingleNodeOptions(), &sm, &rpc);
+    auto s = raft.Initialize(dir);
+    if (!s.ok()) {
+        std::fprintf(stderr, "  [persist] old-format state file rejected: %s\n",
+                     s.ToString().c_str());
+    }
+    assert(s.ok());
+    // Falls back to the opts_.peers seed: {1}.
+    auto cfg = raft.GetConfiguration();
+    assert(cfg.voters == std::set<uint64_t>{1});
+    raft.Stop();
+
+    lightkv_remove_tree(dir);
+}
+
 int main() {
     TestSnapshotRefusedWhenStateMachineCannotSnapshot();
     TestSnapshotCompactsWhenStateMachineWorks();
@@ -1903,6 +2032,10 @@ int main() {
     TestConfigurationSerializeRoundTrip();
     TestConfigurationMajorityRules();
     TestConfigurationRejectsMalformedPayload();
+
+    // Configuration persistence (audit R4 follow-up).
+    TestConfigurationSurvivesRestart();
+    TestConfigurationAbsentSectionFallsBackToSeed();
 
     std::cout << "All Raft tests passed!" << std::endl;
     return 0;
