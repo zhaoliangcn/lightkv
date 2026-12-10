@@ -27,3 +27,9 @@ _t.cpp
 _env.txt
 _vc.txt
 _build.bat
+
+# Local build/verification directories (created by fix sessions)
+build-fix/
+
+# ASan / diagnostic probe artifacts
+_probe/

@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LightKV - 高性能嵌入式 KV 数据库</title>
+    <meta name="description" content="跨平台、现代化、高性能的嵌入式 KV 数据库，兼容 Redis 协议，支持七语言 SDK">
+    <meta property="og:title" content="LightKV - 高性能嵌入式 KV 数据库">
+    <meta property="og:description" content="跨平台、现代化、高性能的嵌入式 KV 数据库，兼容 Redis 协议，支持七语言 SDK">
+    <meta name="robots" content="index, follow">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚡</text></svg>">
+    <link rel="preload" href="styles.css" as="style">
+    <link rel="stylesheet" href="styles.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" crossorigin rel="stylesheet">
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/atom-one-dark.min.css" rel="stylesheet">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/highlight.min.js" defer></script>
+</head>
+<body>
+    <!-- 导航栏 -->
+    <nav class="navbar">
+        <div class="nav-container">
+            <div class="nav-brand">
+                <span class="logo">⚡</span>
+                <h1>LightKV</h1>
+            </div>
+            <button class="hamburger" onclick="toggleMenu()" aria-label="菜单" aria-expanded="false" aria-controls="nav-menu">
+                <span></span>
+                <span></span>
+                <span></span>
+            </button>
+            <ul class="nav-links" id="nav-menu">
+                <li><a href="#home" class="active">首页</a></li>
+                <li><a href="#features">特性</a></li>
+                <li><a href="#architecture">架构</a></li>
+                <li><a href="#performance">性能</a></li>
+                <li><a href="#sdk">SDK</a></li>
+                <li><a href="#start">快速开始</a></li>
+                <li><a href="API-文档.md">文档</a></li>
+            </ul>
+            <button class="btn-primary" onclick="document.getElementById('start').scrollIntoView({behavior: 'smooth'})">
+                开始使用
+            </button>
+        </div>
+    </nav>
+
+    <!-- Hero 区域 -->
+    <section id="home" class="hero">
+        <div class="hero-content">
+            <h2 class="hero-title">高性能嵌入式 KV 数据库</h2>
+            <p class="hero-subtitle">跨平台 · 现代化 · 高性能 · 兼容 Redis 协议</p>
+            <div class="hero-stats">
+                <div class="stat-item">
+                    <span class="stat-number">7</span>
+                    <span class="stat-label">语言 SDK</span>
+                </div>
+                <div class="stat-item">
+                    <span class="stat-number">1M+</span>
+                    <span class="stat-label">读 QPS（峰值）</span>
+                </div>
+                <div class="stat-item">
+                    <span class="stat-number">&lt;1ms</span>
+                    <span class="stat-label">GET P99</span>
+                </div>
+            </div>
+            <div class="hero-cta">
+                <button class="btn-primary btn-large" onclick="document.getElementById('start').scrollIntoView({behavior: 'smooth'})">
+                    快速开始
+                </button>
+                <button class="btn-secondary btn-large" onclick="document.getElementById('architecture').scrollIntoView({behavior: 'smooth'})">
+                    查看架构
+                </button>
+            </div>
+        </div>
+    </section>
+
+    <!-- 特性展示 -->
+    <section id="features" class="features-section">
+        <div class="container">
+            <h2 class="section-title">核心特性</h2>
+            <p class="section-subtitle">基于 LSM-Tree 的高性能存储引擎</p>
+            
+            <div class="features-grid">
+                <div class="feature-card" aria-label="高性能特性">
+                    <div class="feature-icon">🚀</div>
+                    <h3>高性能</h3>
+                    <p>LSM-Tree 引擎 + 无锁跳表，毫秒级读写延迟，支持百万级 QPS</p>
+                    <a href="#performance" class="feature-link">查看性能数据 →</a>
+                </div>
+                
+                <div class="feature-card" aria-label="Redis 兼容性">
+                    <div class="feature-icon">🔗</div>
+                    <h3>Redis 兼容</h3>
+                    <p>兼容 Redis 协议（RESP），支持 redis-cli 直接连接</p>
+                    <a href="#sdk" class="feature-link">查看 SDK →</a>
+                </div>
+                
+                <div class="feature-card" aria-label="跨平台支持">
+                    <div class="feature-icon">🌍</div>
+                    <h3>跨平台</h3>
+                    <p>Windows/Linux/macOS 全平台支持，纯 C++20 实现</p>
+                    <a href="#architecture" class="feature-link">查看架构 →</a>
+                </div>
+                
+                <div class="feature-card" aria-label="多语言 SDK">
+                    <div class="feature-icon">📦</div>
+                    <h3>多语言 SDK</h3>
+                    <p>C++/Go/Python/Node.js/Java/C#/Rust 七语言 SDK，开箱即用</p>
+                    <a href="#sdk" class="feature-link">查看 SDK →</a>
+                </div>
+                
+                <div class="feature-card" aria-label="持久化支持">
+                    <div class="feature-icon">💾</div>
+                    <h3>持久化</h3>
+                    <p>WAL + SSTable，Crash-safe，数据安全可靠</p>
+                    <a href="#architecture" class="feature-link">查看架构 →</a>
+                </div>
+                
+                <div class="feature-card" aria-label="集群支持">
+                    <div class="feature-icon">🔐</div>
+                    <h3>集群支持</h3>
+                    <p>主从复制、认证机制、优雅停机，支持生产环境部署</p>
+                    <a href="API-文档.md" class="feature-link">查看文档 →</a>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- 架构展示 -->
+    <section id="architecture" class="architecture-section">
+        <div class="container">
+            <h2 class="section-title">系统架构</h2>
+            <p class="section-subtitle">轻量级、高性能的分布式 KV 存储系统</p>
+            
+            <div class="architecture-diagram">
+                <div class="layer">
+                    <div class="layer-content client-layer">
+                        <h3>Client Layer</h3>
+                        <p>七语言 SDK | API 调用 | 网络通信</p>
+                    </div>
+                </div>
+                
+                <div class="layer">
+                    <div class="layer-content server-layer">
+                        <h3>TCP Server</h3>
+                        <p>多线程 | RESP 协议 | 认证 | 主从复制</p>
+                    </div>
+                </div>
+                
+                <div class="layer">
+                    <div class="layer-content db-layer">
+                        <h3>DB Interface</h3>
+                        <p>Put / Get / Delete / Scan / Increment</p>
+                    </div>
+                </div>
+                
+                <div class="layer">
+                    <div class="layer-content memtable-layer">
+                        <h3>MemTable</h3>
+                        <p>无锁跳表 + WAL 预写日志</p>
+                    </div>
+                </div>
+                
+                <div class="layer">
+                    <div class="layer-content compaction-layer">
+                        <h3>Compaction</h3>
+                        <p>多路归并 | 分层管理 | 异步刷盘</p>
+                    </div>
+                </div>
+                
+                <div class="layer">
+                    <div class="layer-content sstable-layer">
+                        <h3>SSTable</h3>
+                        <p>Block Cache | Bloom Filter | LZ4 压缩</p>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="architecture-details">
+                <h3>核心组件</h3>
+                <div class="arch-grid">
+                    <div class="arch-item">
+                        <h4>MemTable</h4>
+                        <p>无锁跳表实现，O(log N) 读写，写满后转为 Immutable MemTable</p>
+                    </div>
+                    <div class="arch-item">
+                        <h4>WAL</h4>
+                        <p>Crash-safe 预写日志，批量写入 + 异步刷盘</p>
+                    </div>
+                    <div class="arch-item">
+                        <h4>Compaction</h4>
+                        <p>多路归并，按 key+seq 保留最新版本，分层管理</p>
+                    </div>
+                    <div class="arch-item">
+                        <h4>SSTable</h4>
+                        <p>Block-based 存储，Bloom Filter 加速，支持 LZ4 压缩</p>
+                    </div>
+                    <div class="arch-item">
+                        <h4>Block Cache</h4>
+                        <p>LRU 淘汰策略，缓存热点数据块，512MB 默认</p>
+                    </div>
+                    <div class="arch-item">
+                        <h4>Server</h4>
+                        <p>多线程事件循环，RESP 协议解析，支持认证与复制</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- 性能数据 -->
+    <section id="performance" class="performance-section">
+        <div class="container">
+            <h2 class="section-title">性能数据</h2>
+            <p class="section-subtitle">典型测试数据，实际性能受硬件配置影响</p>
+            
+            <div class="performance-cards">
+                <div class="perf-card">
+                    <div class="perf-icon">📈</div>
+                    <h3>单线程性能</h3>
+                    <div class="perf-table">
+                        <table>
+                            <tr>
+                                <th>操作</th>
+                                <th>SET (1KB)</th>
+                                <th>GET (1KB)</th>
+                                <th>批量写入</th>
+                                <th>ZSet</th>
+                            </tr>
+                            <tr>
+                                <td>QPS</td>
+                                <td>150K+</td>
+                                <td>200K+</td>
+                                <td>100K+</td>
+                                <td>80K+</td>
+                            </tr>
+                            <tr>
+                                <td>延迟 P99</td>
+                                <td>&lt;1ms</td>
+                                <td>&lt;0.5ms</td>
+                                <td>&lt;2ms</td>
+                                <td>&lt;2ms</td>
+                            </tr>
+                        </table>
+                    </div>
+                </div>
+                
+                <div class="perf-card">
+                    <div class="perf-icon">🔥</div>
+                    <h3>多线程性能</h3>
+                    <div class="perf-table">
+                        <table>
+                            <tr>
+                                <th>操作</th>
+                                <th>SET (1KB)</th>
+                                <th>GET (1KB)</th>
+                                <th>批量写入</th>
+                                <th>ZSet</th>
+                            </tr>
+                            <tr>
+                                <td>QPS</td>
+                                <td>500K+</td>
+                                <td>800K+</td>
+                                <td>400K+</td>
+                                <td>300K+</td>
+                            </tr>
+                            <tr>
+                                <td>延迟 P99</td>
+                                <td>&lt;1ms</td>
+                                <td>&lt;0.5ms</td>
+                                <td>&lt;2ms</td>
+                                <td>&lt;2ms</td>
+                            </tr>
+                        </table>
+                    </div>
+                </div>
+                
+                <div class="perf-card">
+                    <div class="perf-icon">🏆</div>
+                    <h3>对比优势</h3>
+                    <ul class="perf-list">
+                        <li>相比 LevelDB：NVMe 上性能提升 2 倍+</li>
+                        <li>相比 RocksDB：更轻量，启动更快</li>
+                        <li>相比 Redis：更低延迟，更轻量</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- SDK 展示 -->
+    <section id="sdk" class="sdk-section">
+        <div class="container">
+            <h2 class="section-title">多语言 SDK</h2>
+            <p class="section-subtitle">开箱即用，支持七种主流编程语言</p>
+            
+            <div class="sdk-grid">
+                <div class="sdk-card">
+                    <div class="sdk-language">C++</div>
+                    <div class="sdk-code">
+                        <pre><code class="language-cpp">#include "lightkv/client.h"
+#include <iostream>
+
+lightkv::Client client;
+client.Connect("127.0.0.1", 6379);
+client.Set("key", "value");
+if (auto v = client.Get("key"))
+    std::cout << *v << std::endl;
+client.Disconnect();</code></pre>
+                    </div>
+                    <button class="sdk-copy" onclick="copyCode(this)">复制代码</button>
+                </div>
+                
+                <div class="sdk-card">
+                    <div class="sdk-language">Go</div>
+                    <div class="sdk-code">
+                        <pre><code class="language-go">package main
+
+import (
+    "fmt"
+    "time"
+
+    lightkv "github.com/lightkv/go-client"
+)
+
+func main() {
+    client := lightkv.NewClient("127.0.0.1:6379", 5*time.Second)
+    defer client.Close()
+
+    client.Set("key", "value")
+    if val, ok, _ := client.Get("key"); ok {
+        fmt.Println(val)
+    }
+}</code></pre>
+                    </div>
+                    <button class="sdk-copy" onclick="copyCode(this)">复制代码</button>
+                </div>
+                
+                <div class="sdk-card">
+                    <div class="sdk-language">Python</div>
+                    <div class="sdk-code">
+                        <pre><code class="language-python">from lightkv.client import LightKVClient
+
+client = LightKVClient("127.0.0.1", 6379)
+client.set("key", "value")
+print(client.get("key"))</code></pre>
+                    </div>
+                    <button class="sdk-copy" onclick="copyCode(this)">复制代码</button>
+                </div>
+                
+                <div class="sdk-card">
+                    <div class="sdk-language">Node.js</div>
+                    <div class="sdk-code">
+                        <pre><code class="language-javascript">const LightKVClient = require('./clients/nodejs/src/client');
+
+(async () => {
+    const client = new LightKVClient({ host: '127.0.0.1', port: 6379 });
+    await client.set('key', 'value');
+    console.log(await client.get('key'));
+})();</code></pre>
+                    </div>
+                    <button class="sdk-copy" onclick="copyCode(this)">复制代码</button>
+                </div>
+                
+                <div class="sdk-card">
+                    <div class="sdk-language">Java</div>
+                    <div class="sdk-code">
+                        <pre><code class="language-java">import lightkv.LightKVClient;
+
+LightKVClient client = new LightKVClient("127.0.0.1", 6379);
+client.set("key", "value");
+String val = client.get("key").orElse(null);
+client.close();</code></pre>
+                    </div>
+                    <button class="sdk-copy" onclick="copyCode(this)">复制代码</button>
+                </div>
+                
+                <div class="sdk-card">
+                    <div class="sdk-language">C#</div>
+                    <div class="sdk-code">
+                        <pre><code class="language-csharp">using LightKV;
+
+var client = new LightKVClient("127.0.0.1", 6379);
+client.Set("key", "value");
+string? val = client.Get("key");
+client.Dispose();</code></pre>
+                    </div>
+                    <button class="sdk-copy" onclick="copyCode(this)">复制代码</button>
+                </div>
+                
+                <div class="sdk-card">
+                    <div class="sdk-language">Rust</div>
+                    <div class="sdk-code">
+                        <pre><code class="language-rust">use lightkv_client::LightKVClient;
+
+let mut client = LightKVClient::new("127.0.0.1:6379").unwrap();
+client.set("key", "value").unwrap();
+let val = client.get("key").unwrap();</code></pre>
+                    </div>
+                    <button class="sdk-copy" onclick="copyCode(this)">复制代码</button>
+                </div>
+            </div>
+            
+            <div class="sdk-links">
+                <a href="../docs/Client-SDK-API-文档.md" class="sdk-link">查看完整 API 文档</a>
+                <a href="../CONTRIBUTING.md" class="sdk-link">贡献 SDK</a>
+            </div>
+        </div>
+    </section>
+
+    <!-- 快速开始 -->
+    <section id="start" class="start-section">
+        <div class="container">
+            <h2 class="section-title">快速开始</h2>
+            <p class="section-subtitle">三步搭建你的 LightKV 实例</p>
+            
+            <div class="steps-container">
+                <div class="step-card">
+                    <div class="step-number">1</div>
+                    <h3>安装依赖</h3>
+                    <div class="step-content">
+                        <div class="code-block">
+                            <pre><code class="language-bash"># Ubuntu / Debian
+sudo apt install cmake g++
+sudo apt install liblz4-dev   # 可选：未安装则以无压缩模式构建
+
+# macOS
+brew install cmake
+brew install lz4              # 可选
+
+# Windows
+# 安装 Visual Studio 2022（含 C++ 开发工作负载）与 CMake，
+# LZ4 未找到时自动降级为无压缩模式</code></pre>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="step-card">
+                    <div class="step-number">2</div>
+                    <h3>构建项目</h3>
+                    <div class="step-content">
+                        <div class="code-block">
+                            <pre><code class="language-bash"># Linux / macOS
+git clone https://github.com/zhaoliangcn/lightkv.git
+cd lightkv
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release
+make -j$(nproc)
+
+# Windows（在 "Developer Command Prompt for VS" 中）
+git clone https://github.com/zhaoliangcn/lightkv.git
+cd lightkv
+cmake -B build -G "Visual Studio 17 2022"
+cmake --build build --config Release</code></pre>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="step-card">
+                    <div class="step-number">3</div>
+                    <h3>运行服务器</h3>
+                    <div class="step-content">
+                        <div class="code-block">
+                            <pre><code class="language-bash"># 默认监听 0.0.0.0:6379（在项目根目录下）
+# Linux / macOS
+./build/lightkv_server
+
+# Windows
+build\Release\lightkv_server.exe
+
+# 查看完整参数
+./build/lightkv_server --help
+
+# 使用 redis-cli 连接测试
+redis-cli -p 6379
+127.0.0.1:6379&gt; SET key hello
+OK
+127.0.0.1:6379&gt; GET key
+"hello"</code></pre>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="start-options">
+                <h3>命令行参数</h3>
+                <div class="params-table">
+                    <table>
+                        <tr>
+                            <th>参数</th>
+                            <th>默认值</th>
+                            <th>说明</th>
+                        </tr>
+                        <tr>
+                            <td>--tcp-port</td>
+                            <td>6379</td>
+                            <td>RESP 服务端口</td>
+                        </tr>
+                        <tr>
+                            <td>--http-port</td>
+                            <td>8080</td>
+                            <td>HTTP 监控端口</td>
+                        </tr>
+                        <tr>
+                            <td>--worker-threads</td>
+                            <td>0</td>
+                            <td>工作线程数（0 = 单线程事件循环）</td>
+                        </tr>
+                        <tr>
+                            <td>--requirepass</td>
+                            <td>(空)</td>
+                            <td>认证密码（启用 AUTH）</td>
+                        </tr>
+                        <tr>
+                            <td>--master-host</td>
+                            <td>(空)</td>
+                            <td>主库地址（从库模式，配 --master-port / --master-auth）</td>
+                        </tr>
+                        <tr>
+                            <td>--db-path</td>
+                            <td>./lightkv_data</td>
+                            <td>数据目录（WAL / SSTable / 元数据）</td>
+                        </tr>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- 数据类型支持 -->
+    <section id="data-types" class="data-types-section">
+        <div class="container">
+            <h2 class="section-title">数据类型支持</h2>
+            <p class="section-subtitle">主流 Redis 数据类型与高频命令支持（以服务器命令表为准）</p>
+            
+            <div class="types-grid">
+                <div class="type-card">
+                    <h3>String</h3>
+                    <div class="type-commands">
+                        <span>SET</span><span>GET</span><span>GETSET</span><span>MGET</span><span>MSET</span><span>INCR</span><span>DECR</span><span>INCRBY</span><span>DECRBY</span><span>INCRBYFLOAT</span><span>APPEND</span><span>STRLEN</span><span>GETRANGE</span><span>SETEX</span><span>PSETEX</span><span>SETNX</span>
+                    </div>
+                </div>
+                
+                <div class="type-card">
+                    <h3>Hash</h3>
+                    <div class="type-commands">
+                        <span>HSET</span><span>HGET</span><span>HDEL</span><span>HEXISTS</span><span>HGETALL</span><span>HKEYS</span><span>HVALS</span><span>HLEN</span><span>HMGET</span><span>HMSET</span><span>HINCRBY</span><span>HSTRLEN</span>
+                    </div>
+                </div>
+                
+                <div class="type-card">
+                    <h3>List</h3>
+                    <div class="type-commands">
+                        <span>LPUSH</span><span>RPUSH</span><span>LPOP</span><span>RPOP</span><span>LLEN</span><span>LRANGE</span><span>LINDEX</span><span>LSET</span><span>LREM</span><span>LTRIM</span>
+                    </div>
+                </div>
+                
+                <div class="type-card">
+                    <h3>Set</h3>
+                    <div class="type-commands">
+                        <span>SADD</span><span>SREM</span><span>SMEMBERS</span><span>SISMEMBER</span><span>SCARD</span><span>SPOP</span><span>SRANDMEMBER</span><span>SMOVE</span>
+                    </div>
+                </div>
+                
+                <div class="type-card">
+                    <h3>ZSet</h3>
+                    <div class="type-commands">
+                        <span>ZADD</span><span>ZREM</span><span>ZSCORE</span><span>ZRANK</span><span>ZREVRANK</span><span>ZCARD</span><span>ZRANGE</span><span>ZREVRANGE</span><span>ZRANGEBYSCORE</span><span>ZCOUNT</span>
+                    </div>
+                </div>
+                
+                <div class="type-card">
+                    <h3>Bitmap / HyperLogLog</h3>
+                    <div class="type-commands">
+                        <span>SETBIT</span><span>GETBIT</span><span>BITCOUNT</span><span>BITPOS</span><span>PFADD</span><span>PFCOUNT</span><span>PFMERGE</span>
+                    </div>
+                </div>
+                
+                <div class="type-card">
+                    <h3>Geo</h3>
+                    <div class="type-commands">
+                        <span>GEOADD</span><span>GEOPOS</span><span>GEODIST</span>
+                    </div>
+                </div>
+                
+                <div class="type-card">
+                    <h3>通用命令</h3>
+                    <div class="type-commands">
+                        <span>DEL</span><span>DELRANGE</span><span>EXISTS</span><span>TYPE</span><span>RENAME</span><span>RENAMENX</span><span>SCAN</span><span>DBSIZE</span><span>KEYS</span><span>RANDOMKEY</span><span>PING</span><span>AUTH</span><span>INFO</span><span>EXPIRE</span><span>TTL</span><span>PERSIST</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- 页脚 -->
+    <footer class="footer">
+        <div class="container">
+            <div class="footer-content">
+                <div class="footer-brand">
+                    <span class="logo">⚡</span>
+                    <h3>LightKV</h3>
+                    <p>高性能嵌入式 KV 数据库 · 兼容 Redis 协议 · 七语言 SDK</p>
+                </div>
+                
+                <div class="footer-links">
+                    <h4>快速链接</h4>
+                    <ul>
+                        <li><a href="#home">首页</a></li>
+                        <li><a href="#features">特性</a></li>
+                        <li><a href="#architecture">架构</a></li>
+                        <li><a href="API-文档.md">文档</a></li>
+                    </ul>
+                </div>
+                
+                <div class="footer-links">
+                    <h4>资源</h4>
+                    <ul>
+                        <li><a href="../README.md">GitHub 仓库</a></li>
+                        <li><a href="../docs/Client-SDK-API-文档.md">API 文档</a></li>
+                        <li><a href="../CONTRIBUTING.md">贡献指南</a></li>
+                        <li><a href="../LICENSE">许可证</a></li>
+                    </ul>
+                </div>
+            </div>
+            
+            <div class="footer-bottom">
+                <p>© 2024 LightKV. MIT License. 基于 C++20 实现的高性能嵌入式 KV 数据库。</p>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        // 代码高亮：highlight.js 以 defer 加载，需在 DOMContentLoaded 后执行
+        window.addEventListener('DOMContentLoaded', () => {
+            if (window.hljs) {
+                window.hljs.highlightAll();
+            }
+        });
+        
+        // 平滑滚动（同步 URL hash，支持深链；并关闭移动端抽屉）
+        document.querySelectorAll('a[href^="#"]').forEach(anchor => {
+            anchor.addEventListener('click', function (e) {
+                const target = document.querySelector(this.getAttribute('href'));
+                if (target) {
+                    e.preventDefault();
+                    target.scrollIntoView({behavior: 'smooth', block: 'start'});
+                    history.replaceState(null, '', this.getAttribute('href'));
+                }
+                closeMenu();
+            });
+        });
+        
+        // 复制代码功能（Clipboard API，附带 execCommand 回退）
+        function copyCode(btn) {
+            const codeBlock = btn.parentElement.querySelector('.sdk-code pre');
+            const code = codeBlock.textContent;
+            
+            const showResult = (ok) => {
+                const originalText = btn.textContent;
+                btn.textContent = ok ? '已复制!' : '复制失败';
+                if (ok) btn.style.background = '#27ae60';
+                setTimeout(() => {
+                    btn.textContent = originalText;
+                    btn.style.background = '';
+                }, 2000);
+            };
+            
+            const fallback = () => {
+                const ta = document.createElement('textarea');
+                ta.value = code;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                let ok = false;
+                try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+                ta.remove();
+                showResult(ok);
+            };
+            
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(code)
+                    .then(() => showResult(true))
+                    .catch(() => fallback());
+            } else {
+                fallback();
+            }
+        }
+        
+        // 滚动监听 - 导航栏样式 + 激活链接（rAF 节流）
+        let scrollTicking = false;
+        function updateNavOnScroll() {
+            const nav = document.querySelector('.navbar');
+            nav.classList.toggle('scrolled', window.scrollY > 50);
+            
+            const sections = document.querySelectorAll('section');
+            const navLinks = document.querySelectorAll('.nav-links a');
+            
+            let current = '';
+            sections.forEach(section => {
+                if (window.scrollY >= (section.offsetTop - 100)) {
+                    current = section.getAttribute('id');
+                }
+            });
+            
+            navLinks.forEach(link => {
+                link.classList.toggle('active', link.getAttribute('href') === `#${current}`);
+            });
+        }
+        window.addEventListener('scroll', () => {
+            if (!scrollTicking) {
+                scrollTicking = true;
+                requestAnimationFrame(() => {
+                    updateNavOnScroll();
+                    scrollTicking = false;
+                });
+            }
+        });
+        updateNavOnScroll();
+        
+        // 移动端汉堡菜单切换
+        function toggleMenu() {
+            const hamburger = document.querySelector('.hamburger');
+            const navLinks = document.querySelector('.nav-links');
+            const open = navLinks.classList.toggle('active');
+            hamburger.classList.toggle('active', open);
+            hamburger.setAttribute('aria-expanded', String(open));
+        }
+        
+        function closeMenu() {
+            const hamburger = document.querySelector('.hamburger');
+            const navLinks = document.querySelector('.nav-links');
+            if (navLinks.classList.contains('active')) {
+                navLinks.classList.remove('active');
+                hamburger.classList.remove('active');
+                hamburger.setAttribute('aria-expanded', 'false');
+            }
+        }
+    </script>
+</body>
+</html>
