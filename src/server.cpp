@@ -350,6 +350,7 @@ public:
                 } else if (fd != tcp_fd_ && fd != http_fd_) {
                     handle_client(fd, readable, writable);
                 }
+                }
             }
 #endif // _WIN32
 
