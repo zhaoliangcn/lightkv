@@ -10,8 +10,10 @@
 // of real state.
 
 #include "test_paths.h"
+#include "lightkv/db.h"
 #include "lightkv/raft.h"
 #include "lightkv/raft_server.h"
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -1995,6 +1997,474 @@ void TestConfigurationAbsentSectionFallsBackToSeed() {
     lightkv_remove_tree(dir);
 }
 
+// ─── P0-1: a restart must not replay the log into a persistent state machine ─
+//
+// The paper keeps commit_index_/last_applied_ volatile, which is only safe when
+// the state machine is rebuilt from the log on every restart. This engine
+// applies into a PERSISTENT DB, so a node that came back used to re-apply every
+// entry above log_base_ onto state that already contained it — INCR ran twice
+// and replicas diverged. Every state machine above is an in-memory counter,
+// which cannot show that; this one is a real DB.
+class DbIncrStateMachine : public RaftStateMachine {
+public:
+    explicit DbIncrStateMachine(DB* db) : db_(db) {}
+
+    void Apply(const std::string&, std::string*) override {
+        WriteOptions wo;
+        int64_t v = 0;
+        Status s = db_->Increment(wo, "counter", 1, &v);
+        assert(s.ok());
+        ++applied_;
+    }
+    std::string TakeSnapshot() override { return ""; }
+    Status ApplySnapshot(const std::string&) override { return Status::OK(); }
+
+    int applied_ = 0;
+
+private:
+    DB* db_;
+};
+
+static long long ReadCounter(DB* db) {
+    std::string value;
+    Status s = db->Get(ReadOptions(), "counter", &value);
+    if (s.IsNotFound()) return 0;
+    assert(s.ok());
+    return std::stoll(value);
+}
+
+void TestRestartDoesNotReapplyToPersistentStateMachine() {
+    const std::string dir = lightkv_test_tmp() + "/lightkv_raft_restart_db";
+    lightkv_remove_tree(dir);
+
+    Options options;
+    options.db_path = dir;
+    options.create_if_missing = true;
+    options.memtable_size = 1024 * 1024;
+
+    // A leader announcing entries [from, to] with leader_commit = commit.
+    auto append = [](Raft* raft, uint64_t from, uint64_t to, uint64_t commit) {
+        AppendEntriesRequest req{};
+        req.term = 1;
+        req.leader_id = 1;
+        req.prev_log_index = from - 1;
+        req.prev_log_term = (from == 1) ? 0 : 1;
+        for (uint64_t i = from; i <= to; ++i) {
+            RaftLogEntry e;
+            e.index = i;
+            e.term = 1;
+            e.type = RaftEntryType::kCommand;
+            e.data = "INCR counter";
+            req.entries.push_back(e);
+        }
+        req.leader_commit = commit;
+        return raft->HandleAppendEntries(req);
+    };
+
+    // Phase 1: five INCRs land in a real DB.
+    {
+        DB* db = nullptr;
+        assert(DB::Open(options, &db).ok());
+        DbIncrStateMachine sm(db);
+        NullRPC rpc;
+        Raft raft(MakeSingleNodeOptions(), &sm, &rpc);
+        assert(raft.Initialize(dir).ok());
+
+        assert(append(&raft, 1, 5, 5).success);
+        assert(sm.applied_ == 5);
+        assert(ReadCounter(db) == 5);
+
+        raft.Stop();
+        delete db;  // the DB destructor syncs and closes the WAL
+    }
+
+    // Phase 2: a fresh Raft over the same directory, with the DB reopened.
+    {
+        DB* db = nullptr;
+        assert(DB::Open(options, &db).ok());
+        // The state machine really is persistent — that is what makes replaying
+        // the log on top of it a correctness bug rather than a rebuild.
+        assert(ReadCounter(db) == 5);
+
+        DbIncrStateMachine sm(db);
+        NullRPC rpc;
+        Raft raft(MakeSingleNodeOptions(), &sm, &rpc);
+        assert(raft.Initialize(dir).ok());
+
+        const auto stats = raft.GetStats();
+        if (stats.last_applied != 5 || stats.commit_index != 5) {
+            std::fprintf(stderr,
+                         "  [restart] apply watermark not restored "
+                         "(applied=%llu commit=%llu, expected 5/5)\n",
+                         (unsigned long long)stats.last_applied,
+                         (unsigned long long)stats.commit_index);
+        }
+        assert(stats.last_applied == 5);
+        assert(stats.commit_index == 5);
+
+        // The first heartbeat after a restart re-announces the commit point.
+        // Nothing may be applied a second time.
+        AppendEntriesRequest beat{};
+        beat.term = 1;
+        beat.leader_id = 1;
+        beat.prev_log_index = 5;
+        beat.prev_log_term = 1;
+        beat.leader_commit = 5;
+        assert(raft.HandleAppendEntries(beat).success);
+        if (sm.applied_ != 0 || ReadCounter(db) != 5) {
+            std::fprintf(stderr,
+                         "  [restart] re-announced commit replayed the log "
+                         "(applied=%d counter=%lld)\n",
+                         sm.applied_, ReadCounter(db));
+        }
+        assert(sm.applied_ == 0);
+        assert(ReadCounter(db) == 5);
+
+        // A genuinely new entry must still be applied exactly once.
+        assert(append(&raft, 6, 6, 6).success);
+        assert(sm.applied_ == 1);
+        assert(ReadCounter(db) == 6);
+
+        raft.Stop();
+        delete db;
+    }
+
+    lightkv_remove_tree(dir);
+}
+
+// ─── P0-2: PreVote must not wedge the election thread ────────────────────
+//
+// HandleElectionTimeout() used to call StartElection() from inside a lock_guard
+// on mu_, and the first thing StartElection() does is lock mu_ again — a
+// self-deadlock on a non-recursive mutex that froze the whole engine (every
+// accessor blocks behind mu_). prevote_enabled defaults to false, so no
+// existing test ever reached it.
+//
+// The role is polled from a HELPER thread on purpose: in the wedged state mu_
+// is held forever, so a GetRole() on the main thread would hang instead of
+// failing. A failed assert aborts the process, which is the only way out.
+void TestPreVoteElectionTimeoutCompletes() {
+    const std::string dir = lightkv_test_tmp() + "/lightkv_raft_prevote_timeout";
+    lightkv_remove_tree(dir);
+
+    RaftOptions opts = MakeSingleNodeOptions();
+    opts.prevote_enabled = true;
+    opts.election_timeout_min_ms = 50;
+    opts.election_timeout_max_ms = 100;
+    opts.heartbeat_interval_ms = 20;
+
+    CountingSnapshotSM sm;
+    NullRPC rpc;
+    Raft raft(opts, &sm, &rpc);
+    assert(raft.Initialize(dir).ok());
+    raft.Start();
+
+    std::atomic<bool> finished{false};
+    std::atomic<bool> became_leader{false};
+    std::thread poller([&]() {
+        while (!finished.load()) {
+            if (raft.GetRole() == RaftRole::kLeader) {
+                became_leader.store(true);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        finished.store(true);
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!finished.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    finished.store(true);
+    if (!became_leader.load()) {
+        std::fprintf(stderr,
+                     "  [prevote] node never became leader with prevote_enabled "
+                     "(election thread wedged, or the probe never succeeded)\n");
+        assert(false);  // abort: the node may be deadlocked holding mu_
+    }
+    poller.join();
+
+    raft.Stop();
+    lightkv_remove_tree(dir);
+}
+
+// ─── P0-3: exactly one applier may drive the state machine ────────────────
+//
+// ReplicateLog() ended with an inline ApplyCommitted() while the dedicated
+// apply thread was calling ApplyCommitted() too. last_applied_ is advanced
+// BEFORE the callback and mu_ is released around it, so the second applier
+// could take the next entry while the first was still inside the state
+// machine: two commands running concurrently, and out of order.
+//
+// This state machine holds its FIRST callback open — exactly the window a
+// second applier would use — and records the peak number of concurrent calls
+// plus the order they arrived in.
+class SerialApplyStateMachine : public RaftStateMachine {
+public:
+    void Apply(const std::string& data, std::string*) override {
+        const int inflight = inflight_.fetch_add(1) + 1;
+        int seen = max_inflight_.load();
+        while (inflight > seen &&
+               !max_inflight_.compare_exchange_weak(seen, inflight)) {
+        }
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            order_.push_back(data);
+            ++calls_;
+            if (hold_first_) {
+                hold_first_ = false;
+                entered_cv_.notify_all();
+                release_cv_.wait_for(lock, std::chrono::milliseconds(400),
+                                     [this]() { return released_; });
+            }
+        }
+        inflight_.fetch_sub(1);
+    }
+    std::string TakeSnapshot() override { return ""; }
+    Status ApplySnapshot(const std::string&) override { return Status::OK(); }
+
+    bool WaitForFirstApply(int timeout_ms) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return entered_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                    [this]() { return calls_ > 0; });
+    }
+    void Release() {
+        std::lock_guard<std::mutex> lock(mu_);
+        released_ = true;
+        release_cv_.notify_all();
+    }
+    int MaxInflight() const { return max_inflight_.load(); }
+    std::vector<std::string> Order() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return order_;
+    }
+
+private:
+    std::atomic<int> inflight_{0};
+    std::atomic<int> max_inflight_{0};
+    mutable std::mutex mu_;
+    std::condition_variable entered_cv_;
+    std::condition_variable release_cv_;
+    std::vector<std::string> order_;
+    int calls_ = 0;
+    bool hold_first_ = true;
+    bool released_ = false;
+};
+
+void TestSingleApplierRunsStateMachineInOrder() {
+    const std::string dir = lightkv_test_tmp() + "/lightkv_raft_single_applier";
+    lightkv_remove_tree(dir);
+
+    RaftOptions opts = MakeSingleNodeOptions();
+    opts.election_timeout_min_ms = 50;
+    opts.election_timeout_max_ms = 100;
+    opts.heartbeat_interval_ms = 20;
+
+    SerialApplyStateMachine sm;
+    NullRPC rpc;
+    Raft raft(opts, &sm, &rpc);
+    assert(raft.Initialize(dir).ok());
+    raft.Start();
+
+    // Single voter: the node elects itself.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (raft.GetRole() != RaftRole::kLeader &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(raft.GetRole() == RaftRole::kLeader);
+
+    // Three commands on top of the leader's no-op entry.
+    for (int i = 0; i < 3; ++i) {
+        assert(raft.Propose("cmd" + std::to_string(i)) > 0);
+    }
+
+    assert(sm.WaitForFirstApply(10000));
+    // Leave the first callback open long enough for a second applier to walk in.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    sm.Release();
+
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (sm.Order().size() < 3 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const std::vector<std::string> order = sm.Order();
+    if (sm.MaxInflight() != 1 || order.size() != 3 || order[0] != "cmd0" ||
+        order[1] != "cmd1" || order[2] != "cmd2") {
+        std::fprintf(stderr, "  [applier] max_inflight=%d applied=%zu order=",
+                     sm.MaxInflight(), order.size());
+        for (const auto& d : order) std::fprintf(stderr, "%s ", d.c_str());
+        std::fprintf(stderr, "\n");
+    }
+    assert(sm.MaxInflight() == 1);
+    assert(order.size() == 3);
+    assert(order[0] == "cmd0");
+    assert(order[1] == "cmd1");
+    assert(order[2] == "cmd2");
+
+    raft.Stop();
+    lightkv_remove_tree(dir);
+}
+
+// ─── P0-4: a completed snapshot must advance the RIGHT peer's slot ───────
+//
+// SendSnapshotToFollower() advanced next_index_/match_index_ using the
+// follower's POSITION in opts_.peers, but those arrays are indexed by
+// peer_slot_ (the configuration's voters in id order). A startup peer list
+// that is not id-ordered therefore wrote another node's progress, and a node
+// added by a config change — absent from opts_.peers — was never advanced at
+// all: the leader re-shipped the same snapshot on every tick, forever.
+//
+// Node 1 starts with peers {3, 1, 2} on purpose: slots 0/1/2 belong to nodes
+// 1/2/3, while opts_.peers[2] is node 2.
+//
+// Both completion paths are covered: a payload at or below snapshot_chunk_size
+// goes out as one InstallSnapshot, a larger one is chunked and completes on a
+// later pass through the loop.
+void TestSnapshotCompletionAdvancesCorrectPeerSlot() {
+    auto run_case = [](const std::string& tag, size_t chunk_size) {
+        const std::string base = lightkv_test_tmp() + "/lightkv_raft_slot_" + tag;
+        lightkv_remove_tree(base);
+
+        RoutingRPC rpc;
+        std::map<uint64_t, std::shared_ptr<CountingSnapshotSM>> sms;
+        std::map<uint64_t, std::shared_ptr<Raft>> nodes;
+
+        auto make_opts = [chunk_size](uint64_t node_id) {
+            RaftOptions opts;
+            opts.node_id = node_id;
+            if (node_id == 1) {
+                // Deliberately NOT id-ordered.
+                opts.peers.push_back(RaftPeer{3, "127.0.0.1", 16381, true});
+                opts.peers.push_back(RaftPeer{1, "127.0.0.1", 16379, true});
+                opts.peers.push_back(RaftPeer{2, "127.0.0.1", 16380, true});
+            } else {
+                opts.peers.push_back(RaftPeer{1, "127.0.0.1", 16379, true});
+                opts.peers.push_back(RaftPeer{2, "127.0.0.1", 16380, true});
+                opts.peers.push_back(RaftPeer{3, "127.0.0.1", 16381, true});
+            }
+            opts.enable_raft = true;
+            if (node_id == 1) {
+                opts.election_timeout_min_ms = 100;
+                opts.election_timeout_max_ms = 100;
+            } else {
+                opts.election_timeout_min_ms = 60000;
+                opts.election_timeout_max_ms = 120000;
+            }
+            opts.heartbeat_interval_ms = 20;
+            opts.snapshot_chunk_size = chunk_size;
+            return opts;
+        };
+
+        auto spawn = [&](uint64_t id) -> std::shared_ptr<Raft> {
+            auto sm = std::make_shared<CountingSnapshotSM>();
+            sms[id] = sm;
+            auto node = std::make_shared<Raft>(make_opts(id), sm.get(), &rpc);
+            const std::string dir = base + "/node" + std::to_string(id);
+            assert(node->Initialize(dir).ok());
+            nodes[id] = node;
+            rpc.Add(id, node);
+            node->Start();
+            return node;
+        };
+
+        spawn(1);
+        spawn(2);
+        spawn(3);
+
+        std::shared_ptr<Raft> leader;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (nodes[1]->GetRole() == RaftRole::kLeader) {
+                leader = nodes[1];
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(leader != nullptr);
+
+        for (int i = 0; i < 5; ++i) {
+            assert(leader->ProposeSync("cmd" + std::to_string(i), 5000));
+        }
+        assert(leader->TriggerSnapshot());
+        const uint64_t baseline = leader->GetLastSnapshotIndex();
+        assert(baseline > 0);
+
+        // Nothing needed a snapshot while everyone was caught up.
+        rpc.ResetCounters();
+
+        // Node 2 comes back with an empty log: only a snapshot can catch it up.
+        rpc.Remove(2);
+        nodes[2]->Stop();
+        nodes.erase(2);
+        const std::string node2_dir = base + "/node2";
+        lightkv_remove_tree(node2_dir);
+        auto sm2 = std::make_shared<CountingSnapshotSM>();
+        sms[2] = sm2;
+        auto reborn = std::make_shared<Raft>(make_opts(2), sm2.get(), &rpc);
+        assert(reborn->Initialize(node2_dir).ok());
+        nodes[2] = reborn;
+        rpc.Add(2, reborn);
+        reborn->Start();
+
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (sm2->applied_snapshots_ == 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        assert(sm2->applied_snapshots_ > 0);
+
+        // Entries committed AFTER the baseline can only arrive through
+        // AppendEntries, which requires the leader to have advanced next_index_
+        // in THIS follower's slot when the snapshot completed.
+        for (int i = 0; i < 3; ++i) {
+            assert(leader->ProposeSync("post" + std::to_string(i), 5000));
+        }
+        const uint64_t target = leader->GetStats().last_applied;
+
+        deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (reborn->GetStats().last_applied < target &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+
+        const uint64_t caught_up = reborn->GetStats().last_applied;
+        std::fprintf(stderr,
+                     "  [slot/%s] baseline=%llu target=%llu follower_applied=%llu "
+                     "snapshots_sent=%d installs=%d\n",
+                     tag.c_str(), (unsigned long long)baseline,
+                     (unsigned long long)target, (unsigned long long)caught_up,
+                     rpc.snapshots_sent(), sm2->applied_snapshots_);
+        if (caught_up < target) {
+            std::fprintf(stderr,
+                         "  [slot/%s] follower never received the entries after the "
+                         "snapshot: its replication slot was not advanced\n",
+                         tag.c_str());
+        }
+        assert(caught_up >= target);
+        // A slot that was never advanced makes the leader re-ship the snapshot
+        // on every tick; each chunked re-transfer installs it again. (The
+        // InstallSnapshot counter is NOT asserted: the leader also ships to the
+        // node while it is unreachable, and a follower that already holds the
+        // baseline acks those without touching its state machine.)
+        if (sm2->applied_snapshots_ != 1) {
+            std::fprintf(stderr, "  [slot/%s] snapshot installed %d times\n",
+                         tag.c_str(), sm2->applied_snapshots_);
+        }
+        assert(sm2->applied_snapshots_ == 1);
+
+        for (auto& kv : nodes) {
+            if (kv.second) kv.second->Stop();
+        }
+        lightkv_remove_tree(base);
+    };
+
+    run_case("single", 256 * 1024);  // payload fits in one message
+    run_case("chunked", 4);          // payload is pushed in chunks
+}
+
 int main() {
     TestSnapshotRefusedWhenStateMachineCannotSnapshot();
     TestSnapshotCompactsWhenStateMachineWorks();
@@ -2036,6 +2506,18 @@ int main() {
     // Configuration persistence (audit R4 follow-up).
     TestConfigurationSurvivesRestart();
     TestConfigurationAbsentSectionFallsBackToSeed();
+
+    // Apply watermark across a restart (P0-1).
+    TestRestartDoesNotReapplyToPersistentStateMachine();
+
+    // PreVote through the full election-timeout path (P0-2).
+    TestPreVoteElectionTimeoutCompletes();
+
+    // Single applier: no concurrent / out-of-order state machine calls (P0-3).
+    TestSingleApplierRunsStateMachineInOrder();
+
+    // Snapshot completion must advance the right peer's slot (P0-4).
+    TestSnapshotCompletionAdvancesCorrectPeerSlot();
 
     std::cout << "All Raft tests passed!" << std::endl;
     return 0;

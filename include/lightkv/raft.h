@@ -432,7 +432,6 @@ private:
     void ReplicateLog(bool is_heartbeat);
 
     // 提交
-    void AdvanceCommitIndex(std::unique_lock<std::mutex>* lock = nullptr);
     // 只推进 commit_index_、不触发状态机应用（供 ReplicateLog 在收到 ack 后
     // 即时刷新提交点使用；应用由 apply 线程完成，避免在复制线程上重入
     // ApplyCommitted）。必须在持有 mu_ 时调用。
@@ -534,6 +533,18 @@ private:
     // carries its own last_included_index/term.
     Status SaveSnapshotData();
     void LoadSnapshotData();
+
+    // Apply watermark (last_applied_ / commit_index_). The paper keeps both
+    // volatile, which is only safe when the state machine is rebuilt from the
+    // log on every restart. This engine applies into a PERSISTENT state machine
+    // (the DB), so without a durable watermark a restart replays every entry
+    // above log_base_ onto state that already contains it — INCR / APPEND /
+    // LPUSH / ZADD run twice and replicas diverge. It lives in its own small
+    // file: routing it through raft_state.dat would turn every apply into a
+    // full log rewrite.
+    std::string RaftAppliedPath() const;
+    Status SaveAppliedState(uint64_t last_applied, uint64_t commit_index);
+    void LoadAppliedState();
 
     // ─── 配置 ───
     RaftOptions opts_;

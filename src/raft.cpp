@@ -723,11 +723,19 @@ void Raft::HandleElectionTimeout() {
             }
             return;
         }
-        // Probe won: it is now safe to become a candidate.
-        std::lock_guard<std::mutex> lock(mu_);
-        if (role_ == RaftRole::kLeader) return;
-        if (current_term_ != probe_term) return;  // term moved under us
-        BecomeCandidate();
+        // Probe won: it is now safe to become a candidate. BecomeCandidate()
+        // mutates persistent state and must run under mu_, but StartElection()
+        // manages mu_ ITSELF (snapshots under the lock, releases it for the
+        // blocking campaign RPCs, re-acquires it to process the results).
+        // Calling it from inside this lock_guard self-deadlocks on the
+        // non-recursive mutex — the election thread then holds mu_ forever and
+        // every other thread in the engine blocks behind it.
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (role_ == RaftRole::kLeader) return;
+            if (current_term_ != probe_term) return;  // term moved under us
+            BecomeCandidate();
+        }
         StartElection();
         return;
     }
@@ -1547,13 +1555,11 @@ void Raft::ReplicateLog(bool is_heartbeat) {
                 // The peer just acknowledged entries up to last_entry_index.
                 // Refresh commit_index_ NOW so a newly added voter's first ack
                 // (which can push match_index_ past a blocked entry) is not
-                // left waiting for the next ReplicateLog tick. We only bump
-                // commit_index_ here and let the apply thread do the actual
-                // state-machine application — calling AdvanceCommitIndex()
-                // directly would run ApplyCommitted() on the replication
-                // thread while it holds mu_, re-introducing the M6 coupling
-                // this refactor exists to remove (and, in TestLeaderShips
-                // SnapshotToLaggingFollower, racing the test's own
+                // left waiting for the next ReplicateLog tick. Only the commit
+                // point is bumped here — the apply thread owns the state
+                // machine, and running ApplyCommitted() on the replication
+                // thread would put a second applier on the same log (and, in
+                // TestLeaderShipsSnapshotToLaggingFollower, race the test's own
                 // TriggerSnapshot/last_applied sampling).
                 const uint64_t old_commit = commit_index_;
                 AdvanceCommitIndexNoApply();
@@ -1603,39 +1609,32 @@ void Raft::ReplicateLog(bool is_heartbeat) {
         }
     }
 
-    // 更新 commit index（把本函数持有的锁传下去）
-    AdvanceCommitIndex(&lock);
+    // Advance commit_index_ and wake the apply thread. The state machine is
+    // deliberately NOT run here: ReplicateLog only ever runs on a started
+    // node, where ApplyLoop is the single applier. The old tail called
+    // ApplyCommitted() inline as well, and because last_applied_ is advanced
+    // BEFORE the callback (with mu_ released around it), the second applier
+    // could take the next entry while the first was still inside the state
+    // machine — two commands running concurrently and out of order.
+    //
+    // The synchronous scaffold path is HandleAppendEntries, which applies
+    // inline only while the apply thread is not running.
+    const uint64_t before = commit_index_;
+    AdvanceCommitIndexNoApply();
+    if (commit_index_ != before) {
+        commit_cv_.notify_all();  // wake ProposeSync waiters + the apply thread
+    }
 }
 
 // ═══════════════════════════════════════════════════
 // 提交管理
 // ═══════════════════════════════════════════════════
 
-void Raft::AdvanceCommitIndex(std::unique_lock<std::mutex>* lock) {
-    if (role_ != RaftRole::kLeader) return;
-
-    // Advance commit_index_ (NoApply variant does the counting), then run the
-    // state machine for everything newly committed. The counting logic lives
-    // in exactly one place (AdvanceCommitIndexNoApply) so the replication
-    // thread's post-ack refresh and this full path cannot drift apart.
-    const uint64_t before = commit_index_;
-    AdvanceCommitIndexNoApply();
-    if (commit_index_ != before) {
-        commit_cv_.notify_all();  // wake ProposeSync waiters + the apply thread
-    }
-    // ApplyCommitted is idempotent w.r.t. last_applied_, so calling it here is
-    // safe even when the apply thread is also running: whichever gets there
-    // first advances last_applied_, the other sees nothing to do. This keeps
-    // the synchronous callers (HandleAppendEntries on a follower, and any
-    // test scaffold that drives the log without Start()) correct while the
-    // dedicated apply thread covers the leader's replication path.
-    ApplyCommitted(lock);
-}
-
 // Advance commit_index_ WITHOUT running the state machine. Used by
-// ReplicateLog right after a peer ack so a newly added voter's first ack is
-// reflected immediately; the actual application is left to the apply thread
-// (which ApplyLoop drives off commit_cv_). Must be called with mu_ held.
+// ReplicateLog (after a peer ack and at the end of a tick) so a newly added
+// voter's first ack is reflected immediately; the actual application is left to
+// the apply thread (which ApplyLoop drives off commit_cv_). Must be called
+// with mu_ held.
 void Raft::AdvanceCommitIndexNoApply() {
     if (role_ != RaftRole::kLeader) return;
 
@@ -1697,6 +1696,8 @@ void Raft::ApplyCommitted(std::unique_lock<std::mutex>* lock) {
         local_lock = std::unique_lock<std::mutex>(mu_);
         lock = &local_lock;
     }
+
+    const uint64_t applied_at_entry = last_applied_;
 
     // `pending` carries one in-flight apply across the unlock window.
     struct Pending {
@@ -1760,6 +1761,24 @@ void Raft::ApplyCommitted(std::unique_lock<std::mutex>* lock) {
         } else {
             // Unreachable: have_pending is always cleared before looping.
             have_pending = false;
+        }
+    }
+
+    // Persist the apply watermark once per batch, with mu_ RELEASED (an fsync
+    // under the global lock would stall heartbeats and inbound RPCs). The state
+    // machine has already seen everything up to last_applied_, so a crash
+    // between a callback and this write can only cost a replay of the entries
+    // applied in this batch — never a skip.
+    if (last_applied_ != applied_at_entry) {
+        const uint64_t applied = last_applied_;
+        const uint64_t commit = commit_index_;
+        lock->unlock();
+        const Status saved = SaveAppliedState(applied, commit);
+        lock->lock();
+        if (!saved.ok()) {
+            RAFT_WARN("Failed to persist apply watermark (applied=%llu commit=%llu): %s",
+                      (unsigned long long)applied, (unsigned long long)commit,
+                      saved.ToString().c_str());
         }
     }
 }
@@ -1898,6 +1917,97 @@ void Raft::LoadSnapshotData() {
     }
     last_snapshot_index_ = snap_index;
     last_snapshot_term_ = snap_term;
+}
+
+std::string Raft::RaftAppliedPath() const {
+    return db_path_.empty() ? "./raft_applied.dat" : db_path_ + "/raft_applied.dat";
+}
+
+// Writes the apply watermark. Called by ApplyCommitted() AFTER the state
+// machine callback returned (and with mu_ released), so the watermark can never
+// claim an entry the state machine has not seen yet.
+//
+// Ordering note: the watermark is fsynced here while the state machine's own
+// write may still sit in the page cache (DB writes default to sync=false). A
+// power failure inside that window can therefore leave the watermark durable
+// and the DB write lost, and the entry would NOT be replayed. The apply path
+// must use durable writes (or the DB must expose a Sync hook) to close it; the
+// opposite direction — a crash before this write — only replays the entries
+// applied in the current batch, which is the at-least-once behaviour we accept.
+Status Raft::SaveAppliedState(uint64_t last_applied, uint64_t commit_index) {
+    if (!opts_.enable_raft || !initialized_) return Status::OK();
+
+    std::string buf;
+    raft_encoding::PutFixed64(&buf, last_applied);
+    raft_encoding::PutFixed64(&buf, commit_index);
+
+    const std::string path = RaftAppliedPath();
+    const std::string tmp_path = path + ".tmp";
+    FILE* fp = fopen(tmp_path.c_str(), "wb");
+    if (!fp) return Status::IOError("cannot write raft applied watermark");
+    size_t written = fwrite(buf.data(), 1, buf.size(), fp);
+    // Same discipline as raft_state.dat: flush + fsync before the rename, so
+    // the atomic swap cannot leave an empty file under the final name.
+    if (written == buf.size() && fflush(fp) != 0) written = 0;
+    int fd = fileno(fp);
+    if (written == buf.size()) {
+#ifdef _WIN32
+        if (_commit(fd) != 0) written = 0;
+#else
+        if (::fsync(fd) != 0) written = 0;
+#endif
+    }
+    fclose(fp);
+    if (written != buf.size()) {
+        std::remove(tmp_path.c_str());
+        return Status::IOError("short write to raft applied watermark");
+    }
+    if (platform_rename(tmp_path.c_str(), path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return Status::IOError("cannot atomically replace raft applied watermark");
+    }
+    return Status::OK();
+}
+
+// Restores the apply watermark. Only called from LoadPersistentState() AFTER
+// the log and the snapshot baseline were loaded, because both clamp it: a
+// watermark that outruns the persisted log (stale file, truncated state file)
+// must not make the node skip entries it still has to apply, and everything
+// below the log/snapshot base is already inside the state machine.
+void Raft::LoadAppliedState() {
+    uint64_t applied = 0;
+    uint64_t commit = 0;
+
+    const std::string path = RaftAppliedPath();
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (fp) {
+        char raw[16];
+        const size_t got = fread(raw, 1, sizeof(raw), fp);
+        fclose(fp);
+        // Exactly two fixed64 fields. Anything else is a torn or foreign file
+        // and must not be trusted.
+        if (got == sizeof(raw)) {
+            size_t off = 0;
+            if (ReadFixed64(raw, sizeof(raw), off, &applied)) {
+                off += 8;
+                ReadFixed64(raw, sizeof(raw), off, &commit);
+            }
+        }
+    }
+
+    // Compaction only drops entries whose effects are covered by an installed
+    // snapshot, so the state machine already holds everything below the base.
+    const uint64_t floor = std::max(log_base_, last_snapshot_index_);
+    if (applied < floor) applied = floor;
+    if (commit < applied) commit = applied;
+
+    const uint64_t last = LastLogIndex();
+    if (applied > last) applied = last;
+    if (commit > last) commit = last;
+    if (commit < applied) commit = applied;
+
+    last_applied_ = applied;
+    commit_index_ = commit;
 }
 
 Status Raft::SavePersistentState() {
@@ -2119,6 +2229,13 @@ Status Raft::LoadPersistentState(const std::string& db_path) {
     // payload file is what actually restores the baseline after a restart.
     LoadSnapshotData();
 
+    // Restore the apply watermark LAST: it is clamped against the log base and
+    // the snapshot baseline, both of which are only known now. A state file
+    // that does not exist at all (first start, or an operator wiping the node's
+    // raft state) deliberately skips this — a watermark from a different log
+    // must never be paired with a fresh one.
+    LoadAppliedState();
+
     return Status::OK();
 }
 
@@ -2294,11 +2411,20 @@ void Raft::SendSnapshotToFollower(uint64_t follower_id) {
         }
         if (!resp.success) return;
         snapshot_sends_.erase(follower_id);
-        for (size_t i = 0; i < opts_.peers.size(); ++i) {
-            if (opts_.peers[i].id != follower_id) continue;
-            next_index_[i] = snap_index + 1;
-            match_index_[i] = snap_index;
-            break;
+        // next_index_/match_index_ are indexed by peer_slot_ (the configuration's
+        // voters in id order), NOT by the position in opts_.peers. Walking
+        // opts_.peers wrote another node's progress whenever the startup peer
+        // list was not id-ordered, and never advanced a node that a config
+        // change added (it is not in opts_.peers at all) — the leader then
+        // re-shipped the same snapshot on every tick, forever.
+        auto slot_it = peer_slot_.find(follower_id);
+        if (slot_it != peer_slot_.end()) {
+            next_index_[slot_it->second] = snap_index + 1;
+            match_index_[slot_it->second] = snap_index;
+        } else {
+            RAFT_WARN("Snapshot installed on follower %llu, which has no "
+                      "replication slot; it will be asked for the snapshot again",
+                      (unsigned long long)follower_id);
         }
         RAFT_LOG("Installed snapshot on follower %lu up to index %lu",
                  follower_id, snap_index);
@@ -2335,11 +2461,15 @@ void Raft::SendSnapshotToFollower(uint64_t follower_id) {
             // signal before advancing next_index_ (below).
             std::lock_guard<std::mutex> lock(mu_);
             snapshot_sends_.erase(follower_id);
-            for (size_t i = 0; i < opts_.peers.size(); ++i) {
-                if (opts_.peers[i].id != follower_id) continue;
-                next_index_[i] = snap_index + 1;
-                match_index_[i] = snap_index;
-                break;
+            // Same slot discipline as the single-message path above.
+            auto slot_it = peer_slot_.find(follower_id);
+            if (slot_it != peer_slot_.end()) {
+                next_index_[slot_it->second] = snap_index + 1;
+                match_index_[slot_it->second] = snap_index;
+            } else {
+                RAFT_WARN("Snapshot installed on follower %llu, which has no "
+                          "replication slot; it will be asked for the snapshot again",
+                          (unsigned long long)follower_id);
             }
             RAFT_LOG("Installed snapshot on follower %lu up to index %lu",
                      follower_id, snap_index);
