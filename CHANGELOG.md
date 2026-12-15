@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+### P0 修复：Raft 复制正确性 + 集群数据正确性
+
+#### 修复
+- **重启重复 apply（Raft）**：`commit_index_` / `last_applied_` 此前不持久化，重启后
+  从 0 开始，而状态机是持久化的 DB —— `log_base_` 之后的日志会被重新 apply 一遍，
+  `INCR` / `APPEND` / `LPUSH` / `ZADD` 重复执行、副本发散。新增 `raft_applied.dat`
+  记录 apply 水位（在状态机回调返回之后、锁外按批落盘），加载时按日志/快照基线与
+  `LastLogIndex()` 收敛。
+- **PreVote 自死锁（Raft）**：`HandleElectionTimeout` 在持有 `mu_` 时调用
+  `StartElection()`，后者自己又要加同一把非递归锁 —— 选举线程永久卡死并带锁阻塞整个
+  引擎。`BecomeCandidate()` 仍持锁，`StartElection()` 移到锁外。
+- **双 applier 并发/乱序（Raft）**：复制线程在 `ReplicateLog` 结尾 inline 调
+  `ApplyCommitted()`，与 apply 线程同时驱动状态机；`last_applied_` 在回调之前推进且
+  回调期间放锁，第二个 applier 会取走下一条，命令并发且乱序执行。复制线程现在只推进
+  `commit_index_` 并唤醒 apply 线程。
+- **快照完成路径槽位错位（Raft）**：`SendSnapshotToFollower` 按 `opts_.peers` 的下标
+  写 `next_index_` / `match_index_`，而这两个数组按 `peer_slot_`（配置投票节点 id 序）
+  索引 —— peers 非 id 升序时会写错别的节点的进度，配置变更新增的节点则永远不前进，
+  leader 每 tick 重复发送同一份快照。两条完成路径均改为按 `peer_slot_` 查找。
+- **TTL 旁路删除导致副本发散（集群）**：TTL 主动扫描与读路径惰性过期此前直接
+  `db_->Delete`，各节点按自己时钟删 key。集群模式下读路径只隐藏过期 key、不再删库，
+  apply 线程完全不读时钟（保证已提交命令在各节点结果一致）；leader 的主动扫描改为
+  通过 Raft 提交 `DEL`。顺带修正主动扫描的前缀：原先传的 C 字符串在内嵌 NUL 处被截断，
+  会匹配到并非 TTL 元数据的 key 并错位切片。
+- **全量同步后 ZSet 内存索引未失效**：`LoadFullImage` 只 `Clear()` + `Put`，没有清
+  `zset_index_hub_`，之后 `ZRANGE` / `ZSCAN` 会继续用旧索引回答已不存在的数据。
+
+#### 已知限制（集群为实验性，勿用于生产）
+- **没有分片**：单 Raft 组全量复制。`CLUSTER` 的 slot 映射、`MOVED` 重定向、
+  `COUNTKEYSINSLOT` / `GETKEYSINSLOT` 未接线，无迁移与再平衡（2.0.0-rc 中的
+  「集群分片 / MOVED 重定向支持」描述与实现不符，以本条为准）。
+- **读不保证线性一致**：读直接走本地 DB，follower 与被隔离的旧 leader 可能返回陈旧
+  数据。计划中的方案是「只读 leader」。
+
 ### 缺陷修复（F-34 ~ F-41）
 
 按「文档声称实现、实际未实现」这一条主线审计引擎与服务端，逐项修复。完整
@@ -60,6 +94,9 @@
   - 16384 Slot 映射管理
   - CLUSTER 命令（KEYSLOT / NODES / SLOTS / INFO / COUNTKEYSINSLOT / GETKEYSINSLOT / MYID）
   - MOVED 重定向支持
+  - ⚠️ 勘误：slot 路由与 MOVED 重定向**未接入命令处理路径**（`ShouldHandleKey` 没有调用方，
+    `COUNTKEYSINSLOT` / `GETKEYSINSLOT` 为空实现），实际运行的是单 Raft 组全量复制。
+    详见 [Unreleased] 的「已知限制」。
 - **Redis → LightKV 迁移工具（lightkv_migrate）**
   - 全量迁移（SCAN/KEYS 遍历所有 key）
   - 按前缀迁移（--prefix 过滤）

@@ -860,6 +860,24 @@ const std::string e_db = lightkv_test_tmp() + "/lightkv_repl_empty";
         }
         assert(minfo.find("connected_slaves:1") != std::string::npos);
 
+        // A zset read on the replica builds its in-memory index, and that index
+        // lives OUTSIDE the DB. The full sync below replaces the whole key
+        // space, so it has to drop the index as well — otherwise the replica
+        // keeps answering ZRANGE from data the new master never had.
+        assert(mc.SendCommand({"ZADD", "stale_zs", "1", "member"}).rfind(":1", 0) == 0);
+        bool zset_synced = false;
+        for (int i = 0; i < 100 && !zset_synced; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            // The first read that sees the member also installs the index:
+            // zscan_all() rebuilds it from the KV scan on a miss.
+            zset_synced = (rc.SendCommand({"ZRANGE", "stale_zs", "0", "-1"})
+                               .find("member") != std::string::npos);
+        }
+        if (!zset_synced) {
+            std::cerr << "  replica never received the zset write" << std::endl;
+        }
+        assert(zset_synced);
+
         // Promotion stops replication and re-opens the node for writes.
         assert(rc.SendCommand({"REPLICAOF", "NO", "ONE"}).rfind("+OK", 0) == 0);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -893,6 +911,15 @@ const std::string e_db = lightkv_test_tmp() + "/lightkv_repl_empty";
             std::cerr << "  an empty master did not clear the replica" << std::endl;
         }
         assert(emptied);
+
+        // The full sync wiped the DB; the in-memory zset index must be gone with
+        // it, or ZRANGE answers from a snapshot of the old key space.
+        const std::string stale = rc.SendCommand({"ZRANGE", "stale_zs", "0", "-1"});
+        if (stale != "*0\r\n") {
+            std::cerr << "  replica served a zset from its stale in-memory index "
+                         "after a full sync: " << stale << std::endl;
+        }
+        assert(stale == "*0\r\n");
 
         empty_master.Stop();
         e_thread.join();

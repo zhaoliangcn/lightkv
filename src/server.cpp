@@ -697,6 +697,16 @@ private:
         return result;
     }
 
+    // 集群模式下把一次「过期删除」交给 Raft 复制（TTL 主动扫描使用）。
+    // 返回 true 表示这条 DEL 已提交并在本地 apply；失去领导权时返回 false，
+    // 由下一轮扫描重试。
+    bool raft_expire_delete(const std::string& key) {
+        if (!raft_) return false;
+        const std::vector<std::string> args = {"DEL", key};
+        std::string result;
+        return raft_->ProposeSync(encode_raft_command(args), 5000, &result);
+    }
+
 public:
     // 由 Raft 状态机在 apply 线程上调用：执行一条已提交的客户端命令。
     // g_applying_command 已置位，因此不会再次走提案路径（否则无限递归）。
@@ -720,25 +730,39 @@ private:
     // ─── TTL Management ───
 
     // Check and expire a key. Returns true if key was expired.
+    //
+    // Cluster mode never deletes here, and never even looks at the clock on the
+    // apply thread:
+    //   - A client read must not delete a key the other replicas still have —
+    //     every node would drop keys on its own clock and the replicas would
+    //     drift apart (an isolated old leader would delete keys the new leader
+    //     still serves). Expiry is only REPORTED, so the read handlers hide the
+    //     key; the deletion travels through the Raft log, proposed by the
+    //     leader's active expire cycle.
+    //   - A replicated command must apply identically on every node, so the
+    //     apply thread must not make a wall-clock decision at all.
     bool expire_if_needed(const std::string& key) {
+        const bool cluster = raft_ != nullptr;
+        if (cluster && g_applying_command) return false;
+
         std::string expiry;
         ReadOptions ro;
         Status s = db_->Get(ro, ttl_key(key), &expiry);
         if (!s.ok()) return false;
         int64_t expiry_ms;
         try { expiry_ms = std::stoll(expiry); } catch (...) { return false; }
-        if (now_ms() >= expiry_ms) {
-            // Key expired: delete it and the ttl metadata
-            WriteOptions wo;
-            db_->Delete(wo, key);
-            db_->Delete(wo, ttl_key(key));
-            // A sorted set keeps its data under its own keys, so expiring it
-            // means removing those too -- otherwise the TTL silently does
-            // nothing to a zset but delete its (nonexistent) user key.
-            erase_zset(key);
-            return true;
-        }
-        return false;
+        if (now_ms() < expiry_ms) return false;
+        if (cluster) return true;  // hidden, not deleted
+
+        // Key expired: delete it and the ttl metadata
+        WriteOptions wo;
+        db_->Delete(wo, key);
+        db_->Delete(wo, ttl_key(key));
+        // A sorted set keeps its data under its own keys, so expiring it
+        // means removing those too -- otherwise the TTL silently does
+        // nothing to a zset but delete its (nonexistent) user key.
+        erase_zset(key);
+        return true;
     }
 
     int64_t get_ttl_ms(const std::string& key) {
@@ -1180,7 +1204,7 @@ private:
 
     std::string handle_get(const std::vector<std::string>& args) {
         if (args.size() < 2) return resp_error("ERR wrong number of arguments for 'get' command");
-        expire_if_needed(args[1]);
+        if (expire_if_needed(args[1])) return resp_nil();
         std::string value;
         ReadOptions ro;
         Status s = db_->Get(ro, args[1], &value);
@@ -1539,7 +1563,10 @@ std::string handle_unwatch(const std::vector<std::string>&) {
         std::vector<std::string> result;
         ReadOptions ro;
         for (size_t i = 1; i < args.size(); ++i) {
-            expire_if_needed(args[i]);
+            if (expire_if_needed(args[i])) {
+                result.push_back("");  // expired: nil, and not deleted locally
+                continue;
+            }
             std::string value;
             Status s = db_->Get(ro, args[i], &value);
             if (s.ok()) {
@@ -1628,7 +1655,7 @@ std::string handle_unwatch(const std::vector<std::string>&) {
 
     std::string handle_strlen(const std::vector<std::string>& args) {
         if (args.size() < 2) return resp_error("ERR wrong number of arguments for 'strlen' command");
-        expire_if_needed(args[1]);
+        if (expire_if_needed(args[1])) return resp_integer(0);
         std::string value;
         ReadOptions ro;
         Status s = db_->Get(ro, args[1], &value);
@@ -1639,7 +1666,7 @@ std::string handle_unwatch(const std::vector<std::string>&) {
 
     std::string handle_getrange(const std::vector<std::string>& args) {
         if (args.size() < 4) return resp_error("ERR wrong number of arguments for 'getrange' command");
-        expire_if_needed(args[1]);
+        if (expire_if_needed(args[1])) return resp_bulk_string("");
         std::string value;
         ReadOptions ro;
         Status s = db_->Get(ro, args[1], &value);
@@ -1668,7 +1695,7 @@ std::string handle_unwatch(const std::vector<std::string>&) {
         int64_t count = 0;
         ReadOptions ro;
         for (size_t i = 1; i < args.size(); ++i) {
-            expire_if_needed(args[i]);
+            if (expire_if_needed(args[i])) continue;
             if (db_->Exists(ro, args[i])) count++;
         }
         return resp_integer(count);
@@ -1734,7 +1761,7 @@ std::string handle_unwatch(const std::vector<std::string>&) {
 
     std::string handle_type(const std::vector<std::string>& args) {
         if (args.size() < 2) return resp_error("ERR wrong number of arguments for 'type' command");
-        expire_if_needed(args[1]);
+        if (expire_if_needed(args[1])) return "+none\r\n";
         ReadOptions ro;
         // Check if it's a Hash
         std::string hmeta;
@@ -1798,7 +1825,7 @@ std::string handle_unwatch(const std::vector<std::string>&) {
             const std::string& key = pr.first;
             // Skip internal TTL keys
             if (is_internal_key(key)) continue;
-            expire_if_needed(key);
+            if (expire_if_needed(key)) continue;
 
             if (pattern == "*") {
                 result.push_back(key);
@@ -4091,6 +4118,25 @@ std::string handle_randomkey(const std::vector<std::string>&) {
 
     // Scan and delete expired keys (similar to Redis active expire)
     void active_expire_cycle() {
+        // Cluster mode: only the leader scans, and it deletes through the Raft
+        // log. A follower (or an isolated old leader) deleting on its own clock
+        // is exactly how the replicas drifted apart.
+        if (raft_ && raft_->GetStats().role != RaftRole::kLeader) return;
+
+        // TTL metadata key prefix: TTL_MAGIC + "_ttl_" + TTL_SEP, i.e. seven
+        // bytes ending in a NUL. Built byte by byte on purpose: passing the
+        // literal "\x01_ttl_\x00" as a C string truncates it at the embedded
+        // NUL, the scan would then match any key starting with "\x01_ttl_", and
+        // the offset below would slice one byte too far — deleting whatever key
+        // happens to sit at that name.
+        static const std::string kTtlPrefix = []() {
+            std::string p;
+            p.push_back('\x01');
+            p += "_ttl_";
+            p.push_back('\x00');
+            return p;
+        }();
+
         WriteOptions wo;
         ReadOptions ro;
         int sampled = 0;
@@ -4100,7 +4146,7 @@ std::string handle_randomkey(const std::vector<std::string>&) {
         for (int iter = 0; iter < max_iterations && ttl_running_.load(); ++iter) {
             // Collect all TTL keys
             std::vector<std::pair<std::string, std::string>> scan_results;
-            Status s = db_->Scan(ro, "\x01_ttl_\x00", 100000, &scan_results);
+            Status s = db_->Scan(ro, kTtlPrefix, 100000, &scan_results);
             if (!s.ok()) break;
 
             if (scan_results.empty()) break;
@@ -4126,11 +4172,25 @@ std::string handle_randomkey(const std::vector<std::string>&) {
 
                 if (now_ms() >= expire_at_ms) {
                     // Extract original key
-                    std::string orig_key = ttl_key.substr(sizeof("\x01_ttl_\x00") - 1);
-                    db_->Delete(wo, orig_key);
-                    db_->Delete(wo, ttl_key);
-                    erase_zset(orig_key);
-                    current_expired++;
+                    std::string orig_key = ttl_key.substr(kTtlPrefix.size());
+                    if (raft_) {
+                        // Replicate the deletion. DEL runs through the same
+                        // handler a client DEL takes, so the key, its TTL
+                        // metadata and any zset data are removed together on
+                        // every node.
+                        //
+                        // Known window: a client SET on this key that commits
+                        // between this decision and the DEL's apply is
+                        // overwritten by the DEL. Closing it needs a
+                        // conditional delete (compare-and-delete on the TTL
+                        // value), which is a separate change.
+                        if (raft_expire_delete(orig_key)) current_expired++;
+                    } else {
+                        db_->Delete(wo, orig_key);
+                        db_->Delete(wo, ttl_key);
+                        erase_zset(orig_key);
+                        current_expired++;
+                    }
                 }
                 sampled++;
             }
@@ -4454,6 +4514,11 @@ std::string handle_randomkey(const std::vector<std::string>&) {
         // master deleted since our last sync would linger forever.
         Status s = db_->Clear();
         if (!s.ok()) return s;
+        // The zset indices live OUTSIDE the DB, so Clear() does not touch them.
+        // Left behind, they keep answering ZRANGE / ZSCAN / ZCOUNT from a
+        // snapshot of data the new master never had — the same reason FLUSHDB
+        // clears the hub.
+        zset_index_hub_.Clear();
         WriteOptions wo;
         wo.sync = false;
         for (const auto& row : rows) {

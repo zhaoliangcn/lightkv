@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -45,6 +46,10 @@ public:
     void Apply(const std::string& data, std::string* result) override {
         std::vector<std::string> args;
         if (!DecodeRaftCommand(data, &args) || args.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(applied_mu);
+            applied.push_back(args);
+        }
         if (server_) {
             std::string resp = server_->ExecuteLocally(args);
             if (result) *result = resp;
@@ -60,6 +65,10 @@ public:
             if (result) *result = ":1\r\n";
         }
     }
+
+    // Every command that reached the state machine through the Raft log.
+    std::vector<std::vector<std::string>> applied;
+    std::mutex applied_mu;
     // Snapshot payload format and restore live in the library, so the test
 // exercises the same code the server runs instead of a copy of it.
 std::string TakeSnapshot() override {
@@ -178,6 +187,10 @@ int main() {
     srv_opts.tcp_port = 16383;
     srv_opts.http_port = 18083;
     srv_opts.raft_ptr = &raft;
+    // No active expire here: the TTL block below checks that the READ path
+    // leaves an expired key in the DB, and a background scan would race it.
+    // The leader-side scan is exercised there through its own Server.
+    srv_opts.ttl_scan_interval_ms = 0;
     Server server(db, srv_opts);
     sm.SetServer(&server);   // replicated commands run through the Server
     std::thread server_thread([&server]() { server.Run(); });
@@ -347,6 +360,73 @@ int main() {
         }
         CHECK(std::string(cmd) + " is refused by the write guard, not after commit",
               guarded);
+    }
+
+    // ── TTL expiry must not write to the local DB ────────────────────────
+    // In cluster mode an expired key is only HIDDEN by the read path. Deleting
+    // it locally would make every node drop keys on its own clock, so replicas
+    // would end up with different key sets; the deletion has to travel through
+    // the Raft log, which is what the leader's active expire cycle does.
+    {
+        const std::string expired_key = "ttl_expired";
+        // TTL metadata key layout: '\x01' + "_ttl_" + '\x00' + key
+        // (src/server_protocol.cpp). Built byte by byte: a C string literal
+        // stops at the embedded NUL.
+        std::string ttl_meta;
+        ttl_meta.push_back('\x01');
+        ttl_meta += "_ttl_";
+        ttl_meta.push_back('\x00');
+        ttl_meta += expired_key;
+        WriteOptions wo;
+        ReadOptions ro;
+        assert(db->Put(wo, expired_key, "value").ok());
+        assert(db->Put(wo, ttl_meta, "1").ok());  // 1 ms after the epoch: long expired
+
+        CHECK("an expired key reads as nil", send_raw("GET " + expired_key) == "$-1\r\n");
+        std::string v;
+        const bool still_there = db->Get(ro, expired_key, &v).ok() && v == "value";
+        if (!still_there) {
+            std::fprintf(stderr, "    the read path deleted the expired key locally\n");
+        }
+        CHECK("the read path did not delete the expired key locally", still_there);
+
+        // The leader's active expire cycle must remove it — through the log.
+        ServerOptions scan_opts;
+        scan_opts.tcp_port = 16394;
+        scan_opts.http_port = 18094;
+        scan_opts.raft_ptr = &raft;
+        scan_opts.ttl_scan_interval_ms = 50;
+        Server scan_server(db, scan_opts);
+        std::thread scan_thread([&scan_server]() { scan_server.Run(); });
+
+        bool deleted = false;
+        for (int i = 0; i < 200 && !deleted; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            deleted = !db->Exists(ro, expired_key);
+        }
+        scan_server.Stop();
+        scan_thread.join();
+
+        if (!deleted) {
+            std::fprintf(stderr, "    the leader's active expire never removed the key\n");
+        }
+        CHECK("the leader's active expire deletes the expired key", deleted);
+        CHECK("its TTL metadata is gone too", !db->Exists(ro, ttl_meta));
+
+        bool via_raft = false;
+        {
+            std::lock_guard<std::mutex> lock(sm.applied_mu);
+            for (const auto& args : sm.applied) {
+                if (args.size() == 2 && args[0] == "DEL" && args[1] == expired_key) {
+                    via_raft = true;
+                }
+            }
+        }
+        if (!via_raft) {
+            std::fprintf(stderr, "    no DEL %s ever reached the state machine\n",
+                         expired_key.c_str());
+        }
+        CHECK("the expiry deletion went through the Raft log", via_raft);
     }
 
     // ── Snapshot image round-trip ────────────────────────────────────
