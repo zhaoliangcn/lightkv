@@ -53,38 +53,6 @@ typedef SSIZE_T ssize_t;
 #define pwrite  platform_pwrite
 #define pread   platform_pread
 
-// _rename needs special handling: ::rename() can't be macro-replaced,
-// so provide platform_rename() for source files to use
-#include <cstdio>
-inline int platform_rename(const char* oldname, const char* newname) {
-#ifdef _WIN32
-    // POSIX rename() atomically REPLACES an existing destination. The MSVC CRT
-    // rename() instead fails with EEXIST, which breaks every write-then-rename
-    // pattern (MANIFEST being the important one). MoveFileExA with
-    // MOVEFILE_REPLACE_EXISTING gives the POSIX semantics.
-    if (MoveFileExA(oldname, newname,
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        return 0;
-    }
-    switch (GetLastError()) {
-        case ERROR_FILE_NOT_FOUND:
-        case ERROR_PATH_NOT_FOUND:
-            errno = ENOENT; break;
-        case ERROR_FILE_EXISTS:
-        case ERROR_ALREADY_EXISTS:
-            errno = EEXIST; break;
-        case ERROR_ACCESS_DENIED:
-        case ERROR_SHARING_VIOLATION:
-            errno = EACCES; break;
-        default:
-            errno = EIO; break;
-    }
-    return -1;
-#else
-    return rename(oldname, newname);
-#endif
-}
-
 // ─── Network: close() vs closesocket() ───
 // On Windows, POSIX close() is #define'd to _close() above.
 // For sockets we need closesocket(), so provide a separate macro
@@ -151,6 +119,44 @@ inline int platform_rename(const char* oldname, const char* newname) {
 #endif
 
 #endif // _WIN32
+
+// ═══════════════════════════════════════════════════════════════
+// rename
+// ═══════════════════════════════════════════════════════════════
+//
+// _rename needs special handling: ::rename() can't be macro-replaced, so
+// source files call platform_rename(). It has to live OUTSIDE the platform
+// blocks above — it used to sit inside the Windows one, which left POSIX
+// builds without it (manifest.cpp's write-then-rename).
+#include <cstdio>
+inline int platform_rename(const char* oldname, const char* newname) {
+#ifdef _WIN32
+    // POSIX rename() atomically REPLACES an existing destination. The MSVC CRT
+    // rename() instead fails with EEXIST, which breaks every write-then-rename
+    // pattern (MANIFEST being the important one). MoveFileExA with
+    // MOVEFILE_REPLACE_EXISTING gives the POSIX semantics.
+    if (MoveFileExA(oldname, newname,
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return 0;
+    }
+    switch (GetLastError()) {
+        case ERROR_FILE_NOT_FOUND:
+        case ERROR_PATH_NOT_FOUND:
+            errno = ENOENT; break;
+        case ERROR_FILE_EXISTS:
+        case ERROR_ALREADY_EXISTS:
+            errno = EEXIST; break;
+        case ERROR_ACCESS_DENIED:
+        case ERROR_SHARING_VIOLATION:
+            errno = EACCES; break;
+        default:
+            errno = EIO; break;
+    }
+    return -1;
+#else
+    return ::rename(oldname, newname);
+#endif
+}
 
 // ═══════════════════════════════════════════════════════════════
 // File I/O wrappers
@@ -334,7 +340,12 @@ inline int platform_statvfs(const char* path, platform_statvfs_t* buf) {
 
 #else
 
-inline int platform_statvfs(const char* path, struct statvfs* buf) {
+// POSIX statvfs already carries f_bavail / f_frsize, so it serves as the shared
+// type. Without this alias the callers (db_impl.cpp) — which are written
+// against platform_statvfs_t — do not compile on Linux.
+typedef struct statvfs platform_statvfs_t;
+
+inline int platform_statvfs(const char* path, platform_statvfs_t* buf) {
     return ::statvfs(path, buf);
 }
 
