@@ -37,7 +37,12 @@
 #ifdef __APPLE__
 #include <sys/event.h>
 #elif !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 #ifdef _WIN32
@@ -69,9 +74,11 @@ static thread_local int g_current_fd = -1;
 // this one does not have to stay a monolith.
 using internal::ConnType;
 using internal::Connection;
+#ifdef _WIN32
 using internal::ListenContext;
 using internal::IocpOverlapped;
 using internal::IOCPOp;
+#endif
 using internal::ThreadPool;
 using internal::WorkerTask;
 using internal::ReplMaster;
@@ -267,7 +274,11 @@ public:
             add_event(wakeup_read, true, false);
         }
 
+#ifdef _WIN32
         fprintf(stderr, "[LightKV] Entering event loop (iocp_=%p, running_=%d)\n", (void*)iocp_, running_.load());
+#else
+        fprintf(stderr, "[LightKV] Entering event loop (running_=%d)\n", running_.load());
+#endif
         fflush(stderr);
         try {
         while (running_.load()) {
@@ -3717,12 +3728,13 @@ std::string handle_randomkey(const std::vector<std::string>&) {
     // ─── Network Helpers ───
 
     int create_server_socket(const std::string& host, uint16_t port) {
-        SOCKET sock = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (sock == INVALID_SOCKET) {
+        int fd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
+        if (fd < 0) {
+#ifdef _WIN32
             fprintf(stderr, "socket() failed: %d\n", WSAGetLastError());
+#endif
             return -1;
         }
-        int fd = static_cast<int>(sock);
         int opt = 1;
         ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
         struct sockaddr_in addr{};
@@ -3730,22 +3742,35 @@ std::string handle_randomkey(const std::vector<std::string>&) {
         addr.sin_port = htons(port);
         addr.sin_addr.s_addr = inet_addr(host.c_str());
         if (::bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-            fprintf(stderr, "bind(%s:%d) failed: %d\n", host.c_str(), port, WSAGetLastError());
+            fprintf(stderr, "bind(%s:%d) failed: %d\n", host.c_str(), port,
+#ifdef _WIN32
+                    WSAGetLastError()
+#else
+                    errno
+#endif
+                    );
             socket_close(fd);
             return -1;
         }
         if (::listen(fd, 128) < 0) {
+#ifdef _WIN32
             fprintf(stderr, "listen failed: %d\n", WSAGetLastError());
+#else
+            fprintf(stderr, "listen failed: %d\n", errno);
+#endif
             socket_close(fd);
             return -1;
         }
         socket_set_nonblocking(fd);
-        fprintf(stderr, "[LightKV] TCP listening on %s:%d (fd=%d, sock=%llu)\n",
-                host.c_str(), port, fd, (unsigned long long)sock);
 #ifdef _WIN32
+        fprintf(stderr, "[LightKV] TCP listening on %s:%d (fd=%d, sock=%llu)\n",
+                host.c_str(), port, fd, (unsigned long long)fd);
         // Store raw SOCKET for IOCP accept (avoids int truncation)
-        if (port == opts_.tcp_port) tcp_listen_sock_ = sock;
-        else if (port == opts_.http_port) http_listen_sock_ = sock;
+        if (port == opts_.tcp_port) tcp_listen_sock_ = fd;
+        else if (port == opts_.http_port) http_listen_sock_ = fd;
+#else
+        fprintf(stderr, "[LightKV] TCP listening on %s:%d (fd=%d)\n",
+                host.c_str(), port, fd);
 #endif
         return fd;
     }
@@ -3846,7 +3871,7 @@ std::string handle_randomkey(const std::vector<std::string>&) {
     }
 
     // ─── IOCP helpers (Phase 2-4) ───
-
+#ifdef _WIN32
     // Post AcceptEx on a listening socket (completion key = 0)
     void post_accept(SOCKET listen_sock, int listen_type) {
         auto* ctx = new ListenContext();
@@ -3999,6 +4024,7 @@ std::string handle_randomkey(const std::vector<std::string>&) {
             post_recv(conn);
         }
     }
+#endif  // _WIN32
 
     void handle_client(int fd, bool readable, bool writable) {
         auto it = connections_.find(fd);

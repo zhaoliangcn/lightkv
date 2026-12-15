@@ -4,6 +4,7 @@
 #include "memtable.h"
 #include "wal.h"
 #include "sstable.h"
+#include "atomic_shared_ptr.h"
 #include "cache.h"
 #include "compaction.h"
 #include "manifest.h"
@@ -235,8 +236,8 @@ private:
     // a reader could observe a half-written control block and follow a stale
     // pointer, and nothing would report it. Loading pins the MemTable, so a
     // flush that clears imm_ cannot destroy a memtable an iterator is walking.
-    std::atomic<std::shared_ptr<MemTable>> mem_;
-    std::atomic<std::shared_ptr<MemTable>> imm_;
+    AtomicSharedPtr<MemTable> mem_;
+    AtomicSharedPtr<MemTable> imm_;
     std::unique_ptr<WALWriter> wal_;
     std::string wal_path_;
     // The WAL that belongs to imm_. Rotated at memtable switch and deleted once
@@ -248,7 +249,7 @@ private:
     // Read by Get/Scan without mutex_ (a large-value pointer is resolved on the
     // read path), replaced wholesale by Clear(). Atomic shared_ptr so a reader
     // either sees the old manager or the new one, never a dangling pointer.
-    std::atomic<std::shared_ptr<VLogManager>> vlog_;
+    AtomicSharedPtr<VLogManager> vlog_;
     std::unique_ptr<RateLimiter> compaction_rate_limiter_;  // v2.0 compaction 限速
     Manifest manifest_;
     // True once MANIFEST holds at least a snapshot. Until then UpdateManifest
