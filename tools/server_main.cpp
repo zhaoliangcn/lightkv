@@ -206,7 +206,12 @@ int main(int argc, char* argv[]) {
         }
 
         lightkv::Status ApplySnapshot(const std::string& data) override {
-            return lightkv::RestoreStateImage(db_, data);
+            lightkv::Status s = lightkv::RestoreStateImage(db_, data);
+            // The zset indices live in the Server, not in the DB, and the image
+            // just replaced the whole key space — anything built from the old
+            // one would keep answering ZRANGE/ZSCAN for data that is gone.
+            if (s.ok() && server_) server_->InvalidateDerivedState();
+            return s;
         }
 
     private:

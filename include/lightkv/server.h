@@ -83,6 +83,15 @@ public:
     // exactly the same code path. Never call this from a request handler.
     std::string ExecuteLocally(const std::vector<std::string>& args);
 
+    // Drop state that is derived from the DB but lives outside it (currently
+    // the in-memory zset indices).
+    //
+    // Anything that replaces the whole key space behind the Server's back — a
+    // Raft snapshot install, for example — must call this afterwards, or the
+    // stale indices keep answering ZRANGE / ZSCAN / ZCOUNT for data that is
+    // gone. (The master/replica full sync does the same inside LoadFullImage.)
+    void InvalidateDerivedState();
+
 private:
     class Impl;
     Impl* impl_;

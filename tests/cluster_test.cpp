@@ -77,7 +77,11 @@ std::string TakeSnapshot() override {
     return image;
 }
 Status ApplySnapshot(const std::string& data) override {
-    return RestoreStateImage(db_, data);
+    Status s = RestoreStateImage(db_, data);
+    // Mirrors RaftCommandAdapter: the zset indices live in the Server, not in
+    // the DB, and the image just replaced the whole key space.
+    if (s.ok() && server_) server_->InvalidateDerivedState();
+    return s;
 }
 
 private:
@@ -166,6 +170,18 @@ int main() {
             return raft.GetStats().commit_index >= idx;
         };
 
+        // Commit and apply are two different threads now that the replication
+        // path only advances commit_index_ (P0-3): the apply thread is woken
+        // through commit_cv_ and gets there a moment later, so poll for the
+        // apply as well instead of sampling it once.
+        auto wait_for_apply = [&raft](uint64_t idx, int max_ms) {
+            for (int waited = 0; waited < max_ms; waited += 20) {
+                if (raft.GetStats().last_applied >= idx) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return raft.GetStats().last_applied >= idx;
+        };
+
         CHECK("leader commits its no-op entry", wait_for_commit(1, 2000));
 
         const int64_t idx = raft.Propose("PROBE");
@@ -179,8 +195,17 @@ int main() {
                          (unsigned long long)a.last_applied);
         }
         CHECK("a proposed entry reaches commit_index", committed);
-        CHECK("a committed entry is applied to the state machine",
-              idx > 0 && a.last_applied >= static_cast<uint64_t>(idx));
+
+        const bool applied = idx > 0 && wait_for_apply(static_cast<uint64_t>(idx), 2000);
+        if (!applied) {
+            a = raft.GetStats();
+            std::fprintf(stderr,
+                         "  [probe] entry %lld committed but never applied "
+                         "(commit=%llu applied=%llu)\n",
+                         (long long)idx, (unsigned long long)a.commit_index,
+                         (unsigned long long)a.last_applied);
+        }
+        CHECK("a committed entry is applied to the state machine", applied);
     }
 
     ServerOptions srv_opts;
@@ -417,16 +442,98 @@ int main() {
         {
             std::lock_guard<std::mutex> lock(sm.applied_mu);
             for (const auto& args : sm.applied) {
-                if (args.size() == 2 && args[0] == "DEL" && args[1] == expired_key) {
+                if (args.size() == 3 && args[0] == "EXPIREDEL" &&
+                    args[1] == expired_key && args[2] == "1") {
                     via_raft = true;
                 }
             }
         }
         if (!via_raft) {
-            std::fprintf(stderr, "    no DEL %s ever reached the state machine\n",
+            std::fprintf(stderr, "    no EXPIREDEL %s ever reached the state machine\n",
                          expired_key.c_str());
         }
         CHECK("the expiry deletion went through the Raft log", via_raft);
+
+        // ── The scan → apply window must not delete a key a client just wrote ──
+        // The scanner reads the TTL value and proposes EXPIREDEL with it. A
+        // client SET that commits in between drops the old TTL, so the pending
+        // delete has to apply to nothing.
+        {
+            const std::string key = "ttl_rewritten";
+            std::string meta;
+            meta.push_back('\x01');
+            meta += "_ttl_";
+            meta.push_back('\x00');
+            meta += key;
+            assert(db->Put(wo, key, "old").ok());
+            assert(db->Put(wo, meta, "1").ok());
+
+            CHECK("SET on an expired key is accepted",
+                  send_raw("SET " + key + " fresh") == "+OK\r\n");
+            CHECK("a plain SET drops the stale TTL", !db->Exists(ro, meta));
+
+            // Replay the delete the scanner would have proposed, with the TTL
+            // value it read before the SET landed.
+            std::string result;
+            const bool committed = raft.ProposeSync(
+                EncodeRaftCommand({"EXPIREDEL", key, "1"}), 5000, &result);
+            CHECK("the stale EXPIREDEL commits", committed);
+            std::string v;
+            const bool survived = db->Get(ro, key, &v).ok() && v == "fresh";
+            if (!survived) {
+                std::fprintf(stderr, "    the stale EXPIREDEL deleted the rewritten key\n");
+            }
+            CHECK("the stale EXPIREDEL deleted nothing", survived);
+
+            // The command is internal: a client must not be able to run it.
+            const std::string r = send_raw("EXPIREDEL " + key + " 1");
+            if (r.rfind("-ERR", 0) != 0) {
+                std::fprintf(stderr, "    EXPIREDEL answered a client: %s\n", r.c_str());
+            }
+            CHECK("EXPIREDEL is refused on the client path", r.rfind("-ERR", 0) == 0);
+        }
+    }
+
+    // ── A Raft snapshot install must invalidate the zset index ────────────
+    // The image replaces the whole key space behind the Server's back, and the
+    // in-memory zset indices live in the Server — left alone they keep
+    // answering ZRANGE / ZSCAN for data the image does not contain.
+    {
+        CHECK("ZADD builds a zset", send_raw("ZADD snapzs 1 member") == ":1\r\n");
+        // ExecPipeline() returns only the header line of an array reply, so the
+        // member count is what can be asserted here. This read is what installs
+        // the in-memory index the snapshot below has to invalidate.
+        const std::string before_snap = send_raw("ZRANGE snapzs 0 -1");
+        if (before_snap.rfind("*1", 0) != 0) {
+            std::fprintf(stderr, "    ZRANGE before the snapshot: %s\n",
+                         before_snap.c_str());
+        }
+        CHECK("ZRANGE sees the member (and builds the index)",
+              before_snap.rfind("*1", 0) == 0);
+
+        const std::string img_path = lightkv_test_tmp() + "/lightkv_cluster_snapidx";
+        lightkv_remove_tree(img_path);
+        Options img_opts;
+        img_opts.db_path = img_path;
+        img_opts.create_if_missing = true;
+        DB* img_db = nullptr;
+        CHECK("image DB opens", DB::Open(img_opts, &img_db).ok());
+        WriteOptions iwo;
+        assert(img_db->Put(iwo, "only_key", "only_value").ok());
+        std::string image;
+        CHECK("image encodes", EncodeStateImage(img_db, &image).ok());
+        delete img_db;
+        lightkv_remove_tree(img_path);
+
+        CHECK("the snapshot installs", sm.ApplySnapshot(image).ok());
+        const std::string after = send_raw("ZRANGE snapzs 0 -1");
+        if (after != "*0\r\n") {
+            std::fprintf(stderr, "    zset index survived the snapshot install: %s\n",
+                         after.c_str());
+        }
+        CHECK("ZRANGE no longer answers from the pre-snapshot index", after == "*0\r\n");
+        CHECK("the image's key is there",
+              send_raw("GET only_key") == "$10\r\nonly_value\r\n");
     }
 
     // ── Snapshot image round-trip ────────────────────────────────────

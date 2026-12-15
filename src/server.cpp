@@ -422,6 +422,9 @@ private:
         cmd_table_["SET"]      = &Impl::handle_set;
         cmd_table_["GET"]      = &Impl::handle_get;
         cmd_table_["DEL"]      = &Impl::handle_del;
+        // Internal: proposed by the leader's TTL active expire, never by clients
+        // (the handler itself refuses anything that is not the apply thread).
+        cmd_table_["EXPIREDEL"] = &Impl::handle_expiredel;
         cmd_table_["DELRANGE"] = &Impl::handle_delrange;
     cmd_table_["FLUSHDB"] = &Impl::handle_flushdb;
     cmd_table_["FLUSHALL"] = &Impl::handle_flushdb;
@@ -698,11 +701,12 @@ private:
     }
 
     // 集群模式下把一次「过期删除」交给 Raft 复制（TTL 主动扫描使用）。
-    // 返回 true 表示这条 DEL 已提交并在本地 apply；失去领导权时返回 false，
-    // 由下一轮扫描重试。
-    bool raft_expire_delete(const std::string& key) {
+    // `expected_ttl` 是扫描时读到的 TTL 元数据值：apply 时若已不一致（key 被重写
+    // 过），条件删除不会误删新值。返回 true 表示该条目已提交并在本地 apply；失去
+    // 领导权时返回 false，由下一轮扫描重试。
+    bool raft_expire_delete(const std::string& key, const std::string& expected_ttl) {
         if (!raft_) return false;
-        const std::vector<std::string> args = {"DEL", key};
+        const std::vector<std::string> args = {"EXPIREDEL", key, expected_ttl};
         std::string result;
         return raft_->ProposeSync(encode_raft_command(args), 5000, &result);
     }
@@ -724,6 +728,10 @@ public:
         g_applying_command = false;
         return resp;
     }
+
+    // 丢掉「派生自 DB、但存在 DB 之外」的状态（目前只有 zset 内存索引）。
+    // 任何绕过本类直接替换整个 key 空间的调用方（Raft 快照安装）都必须随后调用。
+    void InvalidateDerivedState() { zset_index_hub_.Clear(); }
 
 private:
 
@@ -1178,6 +1186,7 @@ private:
         Status s = db_->Put(wo, args[1], args[2]);
 
         // Handle optional PX/EX arguments for TTL
+        bool ttl_set = false;
         if (s.ok() && args.size() >= 4) {
             for (size_t i = 3; i + 1 < args.size(); i += 2) {
                 std::string opt = args[i];
@@ -1186,13 +1195,21 @@ private:
                     int64_t sec = std::stoll(args[i + 1]);
                     int64_t expiry_ms = (opt == "EX") ? now_ms() + sec * 1000 : sec * 1000;
                     s = db_->Put(wo, ttl_key(args[1]), std::to_string(expiry_ms));
+                    ttl_set = true;
                 } else if (opt == "PX" || opt == "PXAT") {
                     int64_t ms = std::stoll(args[i + 1]);
                     int64_t expiry_ms = (opt == "PX") ? now_ms() + ms : ms;
                     s = db_->Put(wo, ttl_key(args[1]), std::to_string(expiry_ms));
+                    ttl_set = true;
                 }
             }
         }
+
+        // Redis semantics: a SET without a TTL option drops the previous TTL.
+        // It is also what makes the leader's conditional expire delete safe — a
+        // key rewritten after the scan no longer carries the TTL value the scan
+        // read, so the pending delete applies to nothing.
+        if (s.ok() && !ttl_set) db_->Delete(wo, ttl_key(args[1]));
 
         // v2.0: 触发 Watch 通知（key 级别监听）
         if (s.ok()) {
@@ -1255,6 +1272,38 @@ private:
             erase_zset(args[i]);
         }
         return resp_integer(count);
+    }
+
+    // EXPIREDEL key expected_ttl — 内部命令，仅由 leader 的 TTL 主动扫描通过 Raft
+    // 提案，不对客户端开放。
+    //
+    // 扫描线程在「判定过期」和「DEL 被 apply」之间有一个窗口：客户端可能刚好
+    // 提交了一次 SET。普通 DEL 会把这把新写的 key 一起删掉。带上扫描时读到的
+    // TTL 值做条件删除即可关闭它——SET / GETSET / MSET 会清掉旧 TTL，条件不再
+    // 成立，这条删除就什么也不做。
+    //
+    // 判定只看库里的状态，不读时钟，所以各节点 apply 的结果一致。
+    std::string handle_expiredel(const std::vector<std::string>& args) {
+        if (args.size() < 3) {
+            return resp_error("ERR wrong number of arguments for 'expiredel' command");
+        }
+        if (!g_applying_command) {
+            return resp_error("ERR EXPIREDEL is an internal command (TTL active expire)");
+        }
+
+        const std::string& key = args[1];
+        ReadOptions ro;
+        std::string current;
+        if (!db_->Get(ro, ttl_key(key), &current).ok()) return resp_integer(0);
+        if (current != args[2]) return resp_integer(0);  // key was rewritten since the scan
+
+        WriteOptions wo;
+        db_->Delete(wo, key);
+        db_->Delete(wo, ttl_key(key));
+        // A sorted set keeps its data under its own keys, so expiring it has to
+        // remove those too (same as DEL).
+        erase_zset(key);
+        return resp_integer(1);
     }
 
     std::string handle_delrange(const std::vector<std::string>& args) {
@@ -1554,6 +1603,9 @@ std::string handle_unwatch(const std::vector<std::string>&) {
         for (size_t i = 1; i + 1 < args.size(); i += 2) {
             Status s = db_->Put(wo, args[i], args[i + 1]);
             if (!s.ok()) return resp_error(s.ToString());
+            // MSET has no TTL option, so every key it sets loses its TTL
+            // (same reasoning as a plain SET).
+            db_->Delete(wo, ttl_key(args[i]));
         }
         return resp_ok();
     }
@@ -1637,6 +1689,8 @@ std::string handle_unwatch(const std::vector<std::string>&) {
         WriteOptions wo;
         Status ps = db_->Put(wo, args[1], args[2]);
         if (!ps.ok()) return resp_error(ps.ToString());
+        // GETSET replaces the value, and like a plain SET it drops the TTL.
+        db_->Delete(wo, ttl_key(args[1]));
         if (s.ok()) return resp_bulk_string(old_value);
         return resp_nil();
     }
@@ -4174,17 +4228,13 @@ std::string handle_randomkey(const std::vector<std::string>&) {
                     // Extract original key
                     std::string orig_key = ttl_key.substr(kTtlPrefix.size());
                     if (raft_) {
-                        // Replicate the deletion. DEL runs through the same
-                        // handler a client DEL takes, so the key, its TTL
-                        // metadata and any zset data are removed together on
-                        // every node.
-                        //
-                        // Known window: a client SET on this key that commits
-                        // between this decision and the DEL's apply is
-                        // overwritten by the DEL. Closing it needs a
-                        // conditional delete (compare-and-delete on the TTL
-                        // value), which is a separate change.
-                        if (raft_expire_delete(orig_key)) current_expired++;
+                        // Replicate the deletion as a CONDITIONAL one: the entry
+                        // carries the TTL value this scan read, and the apply
+                        // side skips the delete if the key was rewritten in the
+                        // meantime (SET / GETSET / MSET drop the old TTL). The
+                        // decision therefore depends only on replicated state,
+                        // never on a local clock.
+                        if (raft_expire_delete(orig_key, expiry_val)) current_expired++;
                     } else {
                         db_->Delete(wo, orig_key);
                         db_->Delete(wo, ttl_key);
@@ -5231,6 +5281,7 @@ void Server::Stop() { impl_->Stop(); }
 std::string Server::ExecuteLocally(const std::vector<std::string>& args) {
     return impl_->ExecuteLocally(args);
 }
+void Server::InvalidateDerivedState() { impl_->InvalidateDerivedState(); }
 
 std::string EncodeRaftCommand(const std::vector<std::string>& args) {
     return encode_raft_command(args);

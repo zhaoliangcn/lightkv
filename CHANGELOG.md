@@ -24,10 +24,14 @@
 - **TTL 旁路删除导致副本发散（集群）**：TTL 主动扫描与读路径惰性过期此前直接
   `db_->Delete`，各节点按自己时钟删 key。集群模式下读路径只隐藏过期 key、不再删库，
   apply 线程完全不读时钟（保证已提交命令在各节点结果一致）；leader 的主动扫描改为
-  通过 Raft 提交 `DEL`。顺带修正主动扫描的前缀：原先传的 C 字符串在内嵌 NUL 处被截断，
+  通过 Raft 提交内部命令 `EXPIREDEL key <扫描时读到的 TTL 值>`——条件删除，key 若在
+  「判定过期」与「apply」之间被客户端重写则跳过（`SET` / `GETSET` / `MSET` 按 Redis
+  语义清掉旧 TTL）。顺带修正主动扫描的前缀：原先传的 C 字符串在内嵌 NUL 处被截断，
   会匹配到并非 TTL 元数据的 key 并错位切片。
 - **全量同步后 ZSet 内存索引未失效**：`LoadFullImage` 只 `Clear()` + `Put`，没有清
   `zset_index_hub_`，之后 `ZRANGE` / `ZSCAN` 会继续用旧索引回答已不存在的数据。
+  Raft 快照安装路径（`RestoreStateImage` 绕过 Server）有同样的问题，新增
+  `Server::InvalidateDerivedState()` 由适配器在安装成功后调用。
 
 #### 已知限制（集群为实验性，勿用于生产）
 - **没有分片**：单 Raft 组全量复制。`CLUSTER` 的 slot 映射、`MOVED` 重定向、
