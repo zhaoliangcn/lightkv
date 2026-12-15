@@ -2,6 +2,7 @@
 #include "lightkv/encoding.h"
 #include "lightkv/platform.h"
 #include <cstring>
+#include <mutex>   // std::unique_lock (wal.h only pulls in <shared_mutex>)
 
 namespace lightkv {
 

@@ -143,6 +143,7 @@ inline int platform_rename(const char* oldname, const char* newname) {
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/types.h>
+#include <sys/statvfs.h>  // struct statvfs for platform_statvfs()
 
 // Windows-specific constants (no-ops on POSIX)
 #ifndef O_BINARY
